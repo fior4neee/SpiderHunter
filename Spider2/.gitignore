@@ -1,0 +1,48 @@
+# Databases and Data Files
+*.sqlite
+*.sqlite3
+*.db
+*.duckdb
+*.csv
+*.tsv
+*.jsonl
+*.ddl
+
+# Archives
+*.zip
+*.tar.gz
+*.rar
+*.tar
+
+# Agent Outputs and Logs
+logs/
+*.log
+results/
+output/
+evaluation_suite/gpt-*/
+evaluation_suite/*_csv/
+
+# Spider2 specific heavy data and caching
+resource/
+cache/
+
+# Virtual Environments
+spider2-agent-*/
+venv/
+env/
+.env/
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Credentials and Secrets
+*credential*.json
+credentials/
+.env
+
+# OS generated files
+.DS_Store
+Thumbs.db

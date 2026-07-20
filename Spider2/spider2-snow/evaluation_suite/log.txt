@@ -1,0 +1,5 @@
+Evaluating Exec Results:   0%|          | 0/1 [00:00<?, ?it/s]Evaluating Exec Results: 100%|██████████| 1/1 [00:00<00:00, 87.57it/s]
+{'sf_bq011': 0}
+Final score: 0.0, Correct examples: 0, Total examples: 1
+Real score: 0.0, Correct examples: 0, Total examples: 547
+Correct IDs saved to: /home/lphan26/Documents/SpiderHunter/Spider2/spider2-snow/evaluation_suite/gpt-4o-mini-testsnow3.csv

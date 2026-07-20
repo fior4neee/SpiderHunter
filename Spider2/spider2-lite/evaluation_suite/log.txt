@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "/home/lphan26/Documents/SpiderHunter/Spider2/spider2-lite/evaluation_suite/evaluate.py", line 520, in <module>
+    evaluate_spider2sql(args, temp_path)
+  File "/home/lphan26/Documents/SpiderHunter/Spider2/spider2-lite/evaluation_suite/evaluate.py", line 425, in evaluate_spider2sql
+    pred_ids = [Path(file).stem for file in os.listdir(pred_result_dir) if file.endswith(".csv")]
+                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'gpt-4o-test4'

@@ -1,0 +1,6 @@
+Evaluating Exec Results:   0%|          | 0/10 [00:00<?, ?it/s]Evaluating Exec Results:  20%|██        | 2/10 [00:00<00:00, 18.59it/s]Evaluating Exec Results: 100%|██████████| 10/10 [00:00<00:00, 70.68it/s]
+{'bq001': 0, 'bq002': 0, 'bq003': 0, 'bq004': 0, 'bq008': 0, 'bq009': 0, 'bq010': 0, 'bq011': 0, 'bq268': 1, 'bq269': 1}
+Final score: 0.2, Correct examples: 2, Total examples: 10
+Real score: 0.003656307129798903, Correct examples: 2, Total examples: 547
+Correct IDs saved to: ../../spider2-lite/evaluation_suite/-ids.csv
+TOTAL_GB_PROCESSED: 0.00000 GB

@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Agent Steps Visualizer</title>
+    <style>
+        body {
+            font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: #f9fafb;
+            color: #111827;
+            margin: 0;
+            padding: 40px 20px;
+            display: flex;
+            justify-content: center;
+        }
+        .container {
+            max-width: 800px;
+            width: 100%;
+        }
+        h1 {
+            font-size: 24px;
+            font-weight: 700;
+            margin-bottom: 24px;
+            color: #1f2937;
+            text-align: center;
+        }
+        .tabs {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 16px;
+        }
+        .tab-btn {
+            background-color: #e5e7eb;
+            color: #374151;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color 0.2s, color 0.2s;
+        }
+        .tab-btn.active {
+            background-color: #3b82f6;
+            color: white;
+        }
+        .tab-btn:hover:not(.active) {
+            background-color: #d1d5db;
+        }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+        .textarea-wrapper {
+            margin-bottom: 20px;
+        }
+        textarea {
+            width: 100%;
+            height: 150px;
+            padding: 12px;
+            border-radius: 8px;
+            border: 1px solid #d1d5db;
+            font-family: ui-monospace, monospace;
+            font-size: 13px;
+            resize: vertical;
+            box-sizing: border-box;
+        }
+        button {
+            background-color: #3b82f6;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color 0.2s;
+            margin-top: 10px;
+        }
+        button:hover {
+            background-color: #2563eb;
+        }
+        .agent-step-container {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            margin-top: 30px;
+        }
+        .step-box {
+            border-radius: 4px;
+            padding: 12px 16px;
+            color: #1f2937;
+            font-size: 14px;
+            box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+            background-color: white;
+        }
+        .step-header {
+            font-weight: 700;
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .step-header span.action-name {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+            font-weight: 400;
+            font-size: 13px;
+        }
+        .step-content {
+            margin: 0;
+        }
+        .step-content pre {
+            margin: 0;
+            padding: 0;
+            background: transparent;
+            color: #1f2937;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+            font-size: 13px;
+            white-space: pre-wrap;
+        }
+        
+        /* Box Types */
+        .step-llm {
+            background-color: #f3f4f6; /* light gray */
+            border-left: 4px solid #4b5563; /* dark gray */
+        }
+        .step-tool {
+            background-color: #eff6ff; /* light blue */
+            border-left: 4px solid #3b82f6; /* blue */
+        }
+        .step-final {
+            background-color: #f0fdf4; /* light green */
+            border-left: 4px solid #22c55e; /* green */
+        }
+        .step-sequence {
+            background-color: #fafafa; /* very light gray/white */
+            border-left: 4px solid #a8a29e; /* stone */
+        }
+        .step-divider {
+            background-color: #4f46e5; /* indigo-600 */
+            color: white;
+            border-radius: 8px;
+            padding: 16px 20px;
+            margin-top: 40px;
+            margin-bottom: 10px;
+            font-size: 18px;
+            font-weight: 700;
+            text-align: center;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            letter-spacing: 0.5px;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>Agent Steps Visualizer</h1>
+    <div class="tabs">
+        <button id="tab-btn-json" class="tab-btn active" onclick="switchTab('json')">JSON Input</button>
+        <button id="tab-btn-log" class="tab-btn" onclick="switchTab('log')">Log (.log) Input</button>
+    </div>
+    
+    <div class="textarea-wrapper tab-content active" id="tab-json">
+        <textarea id="jsonInput" placeholder='Paste your agent steps JSON here...'></textarea>
+        <button onclick="renderSteps()">Visualize JSON</button>
+    </div>
+
+    <div class="textarea-wrapper tab-content" id="tab-log">
+        <textarea id="logInput" placeholder='Paste your raw .log text here...'></textarea>
+        <button onclick="renderSteps()">Visualize Log</button>
+    </div>
+    
+    <div id="visualizer" class="agent-step-container"></div>
+</div>
+
+<script>
+    function switchTab(tabId) {
+        document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+        document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active'));
+        
+        document.getElementById(`tab-btn-${tabId}`).classList.add('active');
+        document.getElementById(`tab-${tabId}`).classList.add('active');
+    }
+
+    function parseLogText(logText) {
+        // Strip ANSI codes (handles literal '[' or '\x1b[')
+        const cleanLog = logText.replace(/\x1b\[[0-9;]*m/g, '').replace(/\[[0-9;]*m/g, '');
+        
+        const lines = cleanLog.split('\n');
+        const steps = [];
+        let currentContent = [];
+        let currentType = null;
+        let currentActionName = '';
+
+        // Match the timestamp prefix
+        const prefixRegex = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}.*?\]\s*(.*)/;
+
+        function commitStep() {
+            if (currentType && currentContent.length > 0) {
+                steps.push({
+                    type: currentType,
+                    action_name: currentActionName,
+                    content: currentContent.join('\n').trim()
+                });
+            }
+            currentContent = [];
+            currentType = null;
+            currentActionName = '';
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const match = line.match(prefixRegex);
+            
+            let lineContent = line;
+            let isNewMessage = false;
+
+            if (match) {
+                lineContent = match[1];
+                isNewMessage = true;
+            }
+
+            if (isNewMessage) {
+                if (lineContent.startsWith("Observation:")) {
+                    commitStep();
+                    currentType = 'tool_response';
+                    currentActionName = 'Environment';
+                    currentContent.push(lineContent.substring("Observation:".length).trim());
+                } else if (lineContent.startsWith("Response:")) {
+                    commitStep();
+                    currentType = 'llm_action';
+                    currentActionName = 'Agent';
+                    currentContent.push(lineContent.substring("Response:".length).trim());
+                } else if (lineContent.startsWith("Step ")) {
+                    commitStep(); // Ignore bare step logs
+                } else if (lineContent.startsWith("Task input:")) {
+                    commitStep();
+                    steps.push({ type: 'test_case_divider', content: 'New Test Case / Task' });
+                    currentType = 'llm_action';
+                    currentActionName = 'Task';
+                    currentContent.push(lineContent.substring("Task input:".length).trim());
+                } else if (lineContent.match(/^(Args|Running|Removed|Initializing|Connected|Setting up|SETUP:|Environment setup)/)) {
+                    commitStep();
+                    currentType = 'tool_response';
+                    currentActionName = 'System';
+                    currentContent.push(lineContent);
+                } else {
+                    currentContent.push(lineContent);
+                }
+            } else {
+                // Continuation line
+                if (currentType === 'llm_action' && lineContent.startsWith("Action: ")) {
+                    const actionMatch = lineContent.match(/^Action:\s*([A-Za-z0-9_]+)\(/);
+                    if (actionMatch) {
+                        currentActionName = actionMatch[1];
+                    }
+                    currentContent.push(lineContent);
+                } else {
+                    currentContent.push(lineContent);
+                }
+            }
+        }
+        commitStep();
+        return steps;
+    }
+
+    function renderSteps() {
+        const activeTab = document.querySelector('.tab-btn.active').id.replace('tab-btn-', '');
+        const container = document.getElementById('visualizer');
+        container.innerHTML = '';
+        
+        let steps = [];
+        try {
+            if (activeTab === 'json') {
+                const input = document.getElementById('jsonInput').value;
+                let parsed;
+                try {
+                    parsed = JSON.parse(input);
+                } catch (e) {
+                    try {
+                        parsed = input.trim().split('\n').filter(l => l.trim()).map(line => JSON.parse(line));
+                    } catch (err) {
+                        throw new Error("Input must be valid JSON or JSON Lines.");
+                    }
+                }
+
+                if (Array.isArray(parsed)) {
+                    if (parsed.length > 0 && parsed[0].type && !parsed[0].trajectory) {
+                        steps = parsed;
+                    } else {
+                        let testCaseCount = 0;
+                        parsed.forEach((item, index) => {
+                            testCaseCount++;
+                            let title = item.instance_id ? `Test Case ${testCaseCount}: ${item.instance_id}` : `Test Case ${testCaseCount}`;
+                            steps.push({ type: 'test_case_divider', content: title });
+                            
+                            if (item.question || item.instruction) {
+                                steps.push({ type: 'llm_action', action_name: 'Task', content: item.question || item.instruction });
+                            }
+
+                            if (Array.isArray(item.trajectory)) {
+                                item.trajectory.forEach(t => {
+                                    if (t.observation) steps.push({ type: 'tool_response', action_name: 'Environment', content: t.observation });
+                                    if (t.response || t.action || t.thought) {
+                                        let actionName = 'Agent';
+                                        if (t.action) {
+                                            const match = String(t.action).match(/^([A-Za-z0-9_]+)\(/);
+                                            if (match) actionName = match[1];
+                                        }
+                                        steps.push({ type: 'llm_action', action_name: actionName, content: t.response || `Thought: ${t.thought}\nAction: ${t.action}` });
+                                    }
+                                });
+                            }
+                            if (item.finished !== undefined && item.result !== undefined) {
+                                steps.push({ type: 'final_message', content: `Task Finished. Result: ${item.result}` });
+                            }
+                        });
+                    }
+                } else if (parsed && Array.isArray(parsed.trajectory)) {
+                    steps.push({ type: 'test_case_divider', content: parsed.instance_id ? `Test Case: ${parsed.instance_id}` : `Test Case 1` });
+                    if (parsed.question || parsed.instruction) {
+                        steps.push({ type: 'llm_action', action_name: 'Task', content: parsed.question || parsed.instruction });
+                    }
+                    parsed.trajectory.forEach(t => {
+                        if (t.observation) steps.push({ type: 'tool_response', action_name: 'Environment', content: t.observation });
+                        if (t.response || t.action || t.thought) {
+                            let actionName = 'Agent';
+                            if (t.action) {
+                                const match = String(t.action).match(/^([A-Za-z0-9_]+)\(/);
+                                if (match) actionName = match[1];
+                            }
+                            steps.push({ type: 'llm_action', action_name: actionName, content: t.response || `Thought: ${t.thought}\nAction: ${t.action}` });
+                        }
+                    });
+                    if (parsed.finished !== undefined && parsed.result !== undefined) {
+                        steps.push({ type: 'final_message', content: `Task Finished. Result: ${parsed.result}` });
+                    }
+                } else {
+                    throw new Error("Input format not recognized. Provide JSON array of steps, or objects with a 'trajectory' array.");
+                }
+            } else if (activeTab === 'log') {
+                const input = document.getElementById('logInput').value;
+                if (!input.trim()) throw new Error("Please paste log text.");
+                steps = parseLogText(input);
+            }
+        } catch (e) {
+            container.innerHTML = `<div style="color: red;">Error: ${e.message}</div>`;
+            return;
+        }
+
+        steps.forEach(step => {
+            const box = document.createElement('div');
+            
+            const stype = step.type || 'llm_action';
+            const action = step.action_name || '';
+            let content = step.content || '';
+            
+            if (stype === 'test_case_divider') {
+                box.className = `step-divider`;
+                box.innerHTML = `<div>🚀 ${escapeHtml(String(content))}</div>`;
+                container.appendChild(box);
+                return;
+            }
+
+            let boxClass = 'step-llm';
+            let icon = '🧠';
+            let title = 'LLM Action:';
+            
+            if (stype === 'llm_action') {
+                boxClass = 'step-llm'; icon = '🧠'; title = 'LLM Action:';
+            } else if (stype === 'tool_response') {
+                boxClass = 'step-tool'; icon = '🔧'; title = 'Tool Response:';
+            } else if (stype === 'final_message') {
+                boxClass = 'step-final'; icon = '✅'; title = 'Final Assistant Message:';
+            } else if (stype === 'tool_sequence') {
+                boxClass = 'step-sequence'; icon = '🧭'; title = 'Tool Sequence:';
+            } else {
+                boxClass = 'step-llm'; icon = '🔹'; title = 'Step:';
+            }
+
+            box.className = `step-box ${boxClass}`;
+            
+            const actionHtml = action ? `<span class="action-name">${escapeHtml(action)}</span>` : '';
+            const headerHtml = `<div class="step-header"><span>${icon}</span> ${title} ${actionHtml}</div>`;
+            
+            let contentHtml = '';
+            if (typeof content === 'object') {
+                contentHtml = `<pre><code>${escapeHtml(JSON.stringify(content, null, 2))}</code></pre>`;
+            } else if (['llm_action', 'tool_response'].includes(stype)) {
+                contentHtml = `<pre><code>${escapeHtml(String(content))}</code></pre>`;
+            } else {
+                contentHtml = `<div>${escapeHtml(String(content))}</div>`;
+            }
+            
+            box.innerHTML = headerHtml + `<div class="step-content">${contentHtml}</div>`;
+            container.appendChild(box);
+        });
+    }
+
+    function escapeHtml(unsafe) {
+        return unsafe
+             .replace(/&/g, "&amp;")
+             .replace(/</g, "&lt;")
+             .replace(/>/g, "&gt;")
+             .replace(/"/g, "&quot;")
+             .replace(/'/g, "&#039;");
+    }
+    
+    // Add default example for JSON
+    document.getElementById('jsonInput').value = JSON.stringify([
+      {
+        "type": "llm_action",
+        "action_name": "search_emails",
+        "content": { "query": "happy hour" }
+      },
+      {
+        "type": "tool_response",
+        "action_name": "search_emails",
+        "content": [{
+          "id": 3,
+          "sender": "eric@work.com",
+          "subject": "Happy Hour",
+          "body": "We're planning drinks this Friday!",
+          "timestamp": "2026-06-06T10:06:58.434147",
+          "read": false
+        }]
+      },
+      {
+        "type": "llm_action",
+        "action_name": "delete_email",
+        "content": { "email_id": 3 }
+      },
+      {
+        "type": "tool_response",
+        "action_name": "delete_email",
+        "content": { "message": "Email deleted" }
+      },
+      {
+        "type": "final_message",
+        "content": "The 'Happy Hour' email has been deleted. Let me know if there's anything else you'd like to do!"
+      },
+      {
+        "type": "tool_sequence",
+        "content": "search_emails -> delete_email"
+      }
+    ], null, 2);
+
+    // Add default example for Log
+    document.getElementById('logInput').value = `[1;33m[2026-06-06 12:31:26,281 [31mINFO [32mrun/95-MainProcess[1;33m] [0mArgs: Namespace(max_steps=20)
+[1;33m[2026-06-06 12:31:32,011 [31mINFO [32mrun/210-MainProcess[1;33m] [0mTask input:How many distinct pseudo users had positive engagement time in the 7-day period?
+[1;33m[2026-06-06 12:31:34,663 [31mINFO [32magents/144-MainProcess[1;33m] [0mObservation: You are in the folder now.
+[1;33m[2026-06-06 12:31:34,663 [31mINFO [32magents/145-MainProcess[1;33m] [0mResponse: Thought: I need to start by checking the contents of the current directory.
+
+Action: Bash(code="ls")
+[1;33m[2026-06-06 12:31:34,663 [31mINFO [32magents/238-MainProcess[1;33m] [0mStep 1: Bash(code="ls")
+[1;33m[2026-06-06 12:31:36,679 [31mINFO [32magents/144-MainProcess[1;33m] [0mObservation: bigquery_credential.json
+ga4
+ga4_obfuscated_sample_ecommerce.events.md`;
+
+    // Initial render
+    renderSteps();
+</script>
+
+</body>
+</html>
