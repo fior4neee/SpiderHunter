@@ -455,5 +455,275 @@ class Terminate(Action):
             output = matches[-1]
             return cls(output=remove_quote(output))
         return None
-    
 
+
+# =====================================================================
+# AGEMEM MEMORY TOOLS
+# =====================================================================
+
+@dataclass
+class Add_memory(Action):
+    action_type: str = field(default="add_memory", init=False, repr=False)
+    content: str = field(default="", metadata={"help": "High-signal string content to store in LTM"})
+    metadata: Dict[str, Any] = field(default_factory=dict, metadata={"help": "Metadata tags dict"})
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Add_memory Action
+* Signature: Add_memory(content="schema or rule definition", metadata={"tag": "value"})
+* Description: Inserts a new high-signal string and its metadata tags into the Long-Term Memory vector database M_t.
+* Example: Add_memory(content="events_20201201 contains user_pseudo_id and event_name columns", metadata={"type": "schema", "table": "events"})
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Add_memory\(content=(?P<quote>\"\"\"|\"|\')(.*?)(?P=quote)(?:,\s*metadata=(.*?))?\)', text, flags=re.DOTALL)
+        if match:
+            content = match.group(2).strip()
+            meta_str = match.group(3)
+            meta_dict = {}
+            if meta_str:
+                try:
+                    import ast
+                    meta_dict = ast.literal_eval(meta_str.strip())
+                except Exception:
+                    meta_dict = {"raw": meta_str.strip()}
+            return cls(content=remove_quote(content), metadata=meta_dict)
+        return None
+
+    def __repr__(self) -> str:
+        return f'Add_memory(content="{self.content}", metadata={self.metadata})'
+
+
+@dataclass
+class Update_memory(Action):
+    action_type: str = field(default="update_memory", init=False, repr=False)
+    memory_id: str = field(default="", metadata={"help": "Unique ID of the memory entry"})
+    content: str = field(default="", metadata={"help": "Updated string content for LTM"})
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Update_memory Action
+* Signature: Update_memory(memory_id="mem_12345678", content="updated content string")
+* Description: Modifies an existing memory entry in M_t when rules or schemas change.
+* Example: Update_memory(memory_id="mem_a1b2c3d4", content="Updated table schema description")
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Update_memory\(memory_id=(.*?), content=(?P<quote>\"\"\"|\"|\')(.*?)(?P=quote)\)', text, flags=re.DOTALL)
+        if match:
+            memory_id = remove_quote(match.group(1).strip())
+            content = remove_quote(match.group(3).strip())
+            return cls(memory_id=memory_id, content=content)
+        return None
+
+    def __repr__(self) -> str:
+        return f'Update_memory(memory_id="{self.memory_id}", content="{self.content}")'
+
+
+@dataclass
+class Delete_memory(Action):
+    action_type: str = field(default="delete_memory", init=False, repr=False)
+    memory_id: str = field(default="", metadata={"help": "Unique ID of memory entry to expunge"})
+    confirmation: bool = field(default=True, metadata={"help": "Confirmation flag"})
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Delete_memory Action
+* Signature: Delete_memory(memory_id="mem_12345678", confirmation=True)
+* Description: Permanently expels stale or incorrect entries from Long-Term Memory M_t.
+* Example: Delete_memory(memory_id="mem_a1b2c3d4", confirmation=True)
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Delete_memory\(memory_id=(.*?)(?:,\s*confirmation=(True|False))?\)', text, flags=re.DOTALL)
+        if match:
+            memory_id = remove_quote(match.group(1).strip())
+            conf_str = match.group(2)
+            confirmation = conf_str.lower() == 'true' if conf_str else True
+            return cls(memory_id=memory_id, confirmation=confirmation)
+        return None
+
+    def __repr__(self) -> str:
+        return f'Delete_memory(memory_id="{self.memory_id}", confirmation={self.confirmation})'
+
+
+@dataclass
+class Retrieve_memory(Action):
+    action_type: str = field(default="retrieve_memory", init=False, repr=False)
+    query: str = field(default="", metadata={"help": "Semantic query string to search M_t"})
+    top_k: int = field(default=3, metadata={"help": "Number of top matching memories to retrieve"})
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Retrieve_memory Action
+* Signature: Retrieve_memory(query="search terms or schema description", top_k=3)
+* Description: Performs semantic vector similarity search over Long-Term Memory M_t and injects top-k matched entries directly into active prompt context C_t.
+* Example: Retrieve_memory(query="ga4 ecommerce purchase table schema", top_k=3)
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Retrieve_memory\(query=(?P<quote>\"\"\"|\"|\')(.*?)(?P=quote)(?:,\s*top_k=(\d+))?\)', text, flags=re.DOTALL)
+        if match:
+            query = remove_quote(match.group(2).strip())
+            top_k_str = match.group(3)
+            top_k = int(top_k_str) if top_k_str else 3
+            return cls(query=query, top_k=top_k)
+        return None
+
+    def __repr__(self) -> str:
+        return f'Retrieve_memory(query="{self.query}", top_k={self.top_k})'
+
+
+@dataclass
+class Summary_context(Action):
+    action_type: str = field(default="summary_context", init=False, repr=False)
+    span: str = field(default="all", metadata={"help": "Range of dialogue history to compress e.g. 'all' or '5'"})
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Summary_context Action
+* Signature: Summary_context(span="all")
+* Description: Compresses a specified range of dialogue history (e.g. 'all' or last 'N' turns) into a concise LLM-generated summary, reclaiming context window tokens.
+* Example: Summary_context(span="all")
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Summary_context\(span=(.*?)\)', text, flags=re.DOTALL)
+        if match:
+            span = remove_quote(match.group(1).strip())
+            return cls(span=span)
+        return None
+
+    def __repr__(self) -> str:
+        return f'Summary_context(span="{self.span}")'
+
+
+@dataclass
+class Filter_context(Action):
+    action_type: str = field(default="filter_context", init=False, repr=False)
+    criteria: str = field(default="", metadata={"help": "Semantic or pattern criteria to purge matching messages"})
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Filter_context Action
+* Signature: Filter_context(criteria="text or topic pattern to purge")
+* Description: Scans active context C_t and purges messages containing semantic matches to the criteria, suppressing noise.
+* Example: Filter_context(criteria="irrelevant distractor topic")
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Filter_context\(criteria=(?P<quote>\"\"\"|\"|\')(.*?)(?P=quote)\)', text, flags=re.DOTALL)
+        if match:
+            criteria = remove_quote(match.group(2).strip())
+            return cls(criteria=criteria)
+        return None
+
+    def __repr__(self) -> str:
+        return f'Filter_context(criteria="{self.criteria}")'
+
+
+def get_memory_tools_json_schemas() -> List[Dict[str, Any]]:
+    """
+    Returns OpenAI / JSON schema tool definitions for all 6 AgeMem memory actions.
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "Add_memory",
+                "description": "Inserts a new high-signal string and its metadata tags into the Long-Term Memory vector database M_t.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "High-signal string content (e.g. DDL schema, join path, business logic)"},
+                        "metadata": {"type": "object", "description": "Metadata key-value tags"}
+                    },
+                    "required": ["content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Update_memory",
+                "description": "Modifies an existing memory entry in M_t when rules or schemas change.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "memory_id": {"type": "string", "description": "ID of memory entry"},
+                        "content": {"type": "string", "description": "Updated content string"}
+                    },
+                    "required": ["memory_id", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Delete_memory",
+                "description": "Permanently expels stale or incorrect entries from Long-Term Memory M_t.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "memory_id": {"type": "string", "description": "ID of memory entry to delete"},
+                        "confirmation": {"type": "boolean", "description": "Confirmation flag"}
+                    },
+                    "required": ["memory_id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Retrieve_memory",
+                "description": "Performs semantic vector similarity search over M_t and injects top-k matched entries directly into active prompt context C_t.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Semantic query string"},
+                        "top_k": {"type": "integer", "description": "Number of matching entries to retrieve", "default": 3}
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Summary_context",
+                "description": "Compresses a specified range of dialogue history into a concise summary, reclaiming context window tokens.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "span": {"type": "string", "description": "Span of dialogue to summarize ('all' or number of turns)", "default": "all"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Filter_context",
+                "description": "Scans active context C_t and purges messages containing semantic matches to criteria, suppressing noise.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "criteria": {"type": "string", "description": "Search pattern or criteria to purge matching messages"}
+                    },
+                    "required": ["criteria"]
+                }
+            }
+        }
+    ]
