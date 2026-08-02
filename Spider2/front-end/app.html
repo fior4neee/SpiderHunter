@@ -336,6 +336,37 @@
                     if (parsed.finished !== undefined && parsed.result !== undefined) {
                         steps.push({ type: 'final_message', content: `Task Finished. Result: ${parsed.result}` });
                     }
+                } else if (parsed && Array.isArray(parsed.group_trajectories)) {
+                    steps.push({ type: 'test_case_divider', content: parsed.instance_id ? `GRPO Training: ${parsed.instance_id}` : `GRPO Training` });
+                    if (parsed.question) {
+                        steps.push({ type: 'llm_action', action_name: 'Task', content: parsed.question });
+                    }
+                    
+                    parsed.group_trajectories.forEach((rollout, index) => {
+                        steps.push({ type: 'test_case_divider', content: `Rollout ${index + 1}` });
+                        
+                        ['tau_1', 'tau_2', 'tau_3'].forEach(phase => {
+                            if (rollout[phase] && Array.isArray(rollout[phase].trajectory)) {
+                                steps.push({ type: 'test_case_divider', content: `Phase: ${phase.toUpperCase()}` });
+                                
+                                rollout[phase].trajectory.forEach(t => {
+                                    if (t.observation) steps.push({ type: 'tool_response', action_name: 'Environment', content: t.observation });
+                                    if (t.response || t.action || t.thought) {
+                                        let actionName = 'Agent';
+                                        if (t.action) {
+                                            const match = String(t.action).match(/^([A-Za-z0-9_]+)\(/);
+                                            if (match) actionName = match[1];
+                                        }
+                                        steps.push({ type: 'llm_action', action_name: actionName, content: t.response || `Thought: ${t.thought}\nAction: ${t.action}` });
+                                    }
+                                });
+                            }
+                        });
+                        
+                        if (rollout.final_done !== undefined) {
+                            steps.push({ type: 'final_message', content: `Rollout Finished. Result: ${rollout.final_result || 'None'}, Memories: ${rollout.memories_count || 0}` });
+                        }
+                    });
                 } else {
                     throw new Error("Input format not recognized. Provide JSON array of steps, or objects with a 'trajectory' array.");
                 }

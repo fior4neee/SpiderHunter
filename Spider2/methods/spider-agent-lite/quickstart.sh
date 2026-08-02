@@ -17,3 +17,10 @@ python3.11 run.py --model $MODEL -s $SUFFIX -i 0-10 --overwriting
 python get_spider2lite_submission_data.py --experiment_suffix $EXPERIMENT_NAME --results_folder_name ../../spider2-lite/evaluation_suite/$EXPERIMENT_NAME
 # Run Evaluation Suite
 python3.11 ../../spider2-lite/evaluation_suite/evaluate.py --mode exec_result --result_dir ../../spider2-lite/evaluation_suite/$EXPERIMENT_NAME --gold_dir ../../spider2-lite/evaluation_suite/gold
+
+
+python3.11 run_agemem_training.py \
+  --task_id bq051 \
+  --model gpt-4o \
+  --num_rollouts 2 \
+  --initial_memory_store ./agemem_training_results/20260802_task_bq097_agemem_training_results/agemem_store_latest.json

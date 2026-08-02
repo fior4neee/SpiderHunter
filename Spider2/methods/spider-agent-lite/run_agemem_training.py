@@ -18,7 +18,19 @@ from spider_agent.training.grpo import StepwiseGRPO, CompositeRewardCalculator
 from spider_agent.agent.action import get_memory_tools_json_schemas
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+# Configure logging (both console and logs/*.log file)
+os.makedirs("logs", exist_ok=True)
+datetime_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+log_file_path = os.path.join("logs", f"agemem_training_{datetime_str}.log")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler(log_file_path, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
 logger = logging.getLogger("run_agemem_training")
 
 
@@ -42,7 +54,8 @@ def run_grpo_training_loop(
     max_stage1_steps: Optional[int] = None,
     max_stage2_steps: Optional[int] = None,
     max_stage3_steps: Optional[int] = None,
-    resume: bool = False
+    resume: bool = False,
+    initial_memory_store: Optional[str] = None
 ):
     # Default to full stage step capacity (30 rounds per stage) if not specified
     s1_steps = max_stage1_steps if max_stage1_steps is not None else 30
@@ -51,6 +64,8 @@ def run_grpo_training_loop(
 
     logger.info(f"Stage step budgets: Stage 1 = {s1_steps}, Stage 2 = {s2_steps}, Stage 3 = {s3_steps}")
     logger.info(f"Training output directory: {output_dir}")
+    if initial_memory_store:
+        logger.info(f"Initial Memory Store snapshot provided: {initial_memory_store}")
 
     os.makedirs(output_dir, exist_ok=True)
     grpo_engine = StepwiseGRPO()
@@ -128,15 +143,18 @@ def run_grpo_training_loop(
             # Initialize agent instance for rollout k
             agent = AgeMemAgent(model=model, max_tokens=1500, temperature=0.7)
             
-            # If previous memory store state exists, pre-load persistent memories
+            # Load initial memory store snapshot if specified
+            has_loaded_memories = False
+            if initial_memory_store and os.path.exists(initial_memory_store):
+                loaded_cnt = agent.memory_store.load_memories_from_file(initial_memory_store)
+                if loaded_cnt > 0:
+                    has_loaded_memories = True
+
+            # Also load any memories accumulated in current run output directory
             if os.path.exists(memory_store_file):
-                try:
-                    with open(memory_store_file, "r", encoding="utf-8") as f:
-                        saved_mems = json.load(f)
-                        for m in saved_mems:
-                            agent.memory_store.add_memory(m.get("content", ""), m.get("metadata", {}))
-                except Exception as e:
-                    logger.debug(f"Memory store pre-load skipped: {e}")
+                loaded_cnt = agent.memory_store.load_memories_from_file(memory_store_file)
+                if loaded_cnt > 0:
+                    has_loaded_memories = True
 
             pipeline = AgeMemPipeline(
                 agent=agent,
@@ -147,13 +165,16 @@ def run_grpo_training_loop(
                 max_stage3_steps=s3_steps
             )
 
-            # Execute 3-Stage rollout pipeline
-            unified_trajectory = pipeline.run_unified_pipeline(rollout_task)
+            # Execute 3-Stage rollout pipeline (preserve pre-loaded memories if present)
+            unified_trajectory = pipeline.run_unified_pipeline(
+                rollout_task,
+                preserve_initial_memory=has_loaded_memories
+            )
             
             env.close()
             
             group_trajectories.append(unified_trajectory)
-            all_accumulated_memories.extend(agent.memory_store.memories)
+            all_accumulated_memories.extend(agent.memory_store.get_all_memories())
 
             # Mock / standard evaluation result for rollout k
             mock_eval = {
@@ -254,6 +275,7 @@ def main():
     parser.add_argument("--max_stage2_steps", type=int, default=None, help="Max steps for Stage 2 (STM Control under Distractors). Defaults to max (30) if omitted.")
     parser.add_argument("--max_stage3_steps", type=int, default=None, help="Max steps for Stage 3 (Task Execution). Defaults to max (30) if omitted.")
     parser.add_argument("--resume", action="store_true", help="Resume training from latest saved checkpoint")
+    parser.add_argument("--initial_memory_store", type=str, default=None, help="Path to initial LTM memory store snapshot (e.g. agemem_store_latest.json from a previous task run)")
 
     args = parser.parse_args()
 
@@ -307,7 +329,8 @@ def main():
         max_stage1_steps=args.max_stage1_steps,
         max_stage2_steps=args.max_stage2_steps,
         max_stage3_steps=args.max_stage3_steps,
-        resume=args.resume
+        resume=args.resume,
+        initial_memory_store=args.initial_memory_store
     )
 
 

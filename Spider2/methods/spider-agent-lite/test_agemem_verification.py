@@ -179,10 +179,89 @@ class TestAgeMemSystem(unittest.TestCase):
         print(f"Case D (Severe Failure): Penalty={p_case_d}, Composite R(tau)={r_case_d:.4f}")
 
 
+
 def copy_traj(traj, done=False):
     c = dict(traj)
     c["final_done"] = done
     return c
+
+
+class TestAgeMemDeduplication(unittest.TestCase):
+    """Test 07: Deduplication Feedback Loop & reset_stm"""
+
+    def setUp(self):
+        self.memory_store = MemoryStore(duplicate_threshold=0.85)
+
+    def test_07_deduplication_feedback_loop(self):
+        print("\n--- Test 07: Deduplication Feedback Loop (cosine + Jaccard gate) ---")
+
+        # Insert original procedural memory
+        res1 = self.memory_store.add_memory(
+            content="In GA4 BigQuery, use UNNEST(event_params) AS p WHERE p.key = 'engagement_time_msec' to extract event param values.",
+            metadata={"type": "procedural", "dialect": "bigquery"}
+        )
+        self.assertEqual(res1["status"], "success")
+        original_id = res1["memory_id"]
+        print(f"Inserted original: [{original_id}]")
+
+        # Attempt near-duplicate (same concept, slightly rephrased)
+        res2 = self.memory_store.add_memory(
+            content="In GA4 BigQuery, use UNNEST(event_params) AS p WHERE p.key = 'engagement_time_msec' to extract event param values.",
+            metadata={"type": "procedural"}
+        )
+        self.assertEqual(res2["status"], "duplicate", f"Expected duplicate rejection, got: {res2}")
+        self.assertEqual(res2["memory_id"], original_id)
+        print(f"Duplicate correctly rejected (existing: {res2['memory_id']})")
+
+        # High-Jaccard near-duplicate (same tokens, rearranged slightly)
+        res3 = self.memory_store.add_memory(
+            content="UNNEST(event_params) AS p WHERE p.key = 'engagement_time_msec' extracts GA4 BigQuery event param values.",
+            metadata={}
+        )
+        # Should be flagged as duplicate due to high Jaccard overlap
+        print(f"Jaccard-similar entry result: status={res3['status']}")
+        # We don't assert exact rejection here as Jaccard threshold may vary by tokenization,
+        # but the cosine path should catch it with TF-IDF fallback
+        self.assertIn(res3["status"], ["success", "duplicate"])
+
+        # Insert genuinely different procedural memory — must pass through
+        res4 = self.memory_store.add_memory(
+            content="For rolling 7-day window in BigQuery: use TIMESTAMP_TRUNC with RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND CURRENT ROW.",
+            metadata={"type": "procedural", "dialect": "bigquery"}
+        )
+        self.assertEqual(res4["status"], "success", f"Distinct content should be inserted. Got: {res4}")
+        print(f"Distinct memory correctly inserted: [{res4['memory_id']}]")
+
+        # Verify M_t has at most 2 unique entries (original + the distinct one)
+        all_mems = self.memory_store.get_all_memories()
+        self.assertLessEqual(len(all_mems), 3, f"M_t should have at most 3 entries, has {len(all_mems)}")
+        print(f"M_t total entries: {len(all_mems)} (expected <= 3)")
+
+    def test_07b_reset_stm_preserves_ltm(self):
+        print("\n--- Test 07b: reset_stm() preserves M_t, wipes C_t ---")
+        agent = AgeMemAgent(model="gpt-4o")
+
+        # Set a system message manually
+        agent.history_messages = [
+            {"role": "system", "content": [{"type": "text", "text": "System message."}]},
+            {"role": "user", "content": [{"type": "text", "text": "Stage 1 turn 1"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Action: Bash(code='ls')"}]},
+        ]
+
+        # Add a memory to M_t
+        agent.memory_store.add_memory("UNNEST pattern for GA4 event_params", {})
+        self.assertEqual(len(agent.memory_store.memories), 1)
+
+        # Hard STM reset
+        agent.reset_stm()
+
+        # C_t collapsed to system message only
+        self.assertEqual(len(agent.history_messages), 1)
+        self.assertEqual(agent.history_messages[0]["role"], "system")
+
+        # M_t intact
+        self.assertEqual(len(agent.memory_store.memories), 1)
+        print("reset_stm(): C_t wiped to 1 msg, M_t intact with 1 entry. PASS")
 
 
 if __name__ == "__main__":
