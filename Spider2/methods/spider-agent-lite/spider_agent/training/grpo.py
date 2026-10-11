@@ -121,59 +121,105 @@ class CompositeRewardCalculator:
     def compute_memory_reward(self, trajectory: Dict[str, Any]) -> float:
         """
         R_memory = 1/3 * (R_storage + R_maintenance + R_relevance)
-        
+
         Where:
-        - R_storage: quality_ratio based on signal vs redundancy, penalized if distractor memory chosen/useful memory deleted
+        - R_storage: Hybrid classifier distinguishing high-value procedural memories
+                     from raw DDL dumps. Penalizes distractor contamination and deduplication violations.
         - R_maintenance: 1.0 if UPDATE or DELETE memory action performed, else 0.0
-        - R_relevance: S_LLM(R, q) semantic match between stored/retrieved memories and target query
+        - R_relevance: S_LLM(R, q) semantic match between stored memories and target query
         """
+        # Procedural/methodological keywords — high cross-task transfer value
+        PROCEDURAL_KEYWORDS = {
+            "unnest", "window", "partition", "lag", "lead", "datediff", "timestamp_diff",
+            "st_dwithin", "st_distance", "st_geogpoint", "retention", "cohort", "sessionize",
+            "interval", "extract", "date_trunc", "array_agg", "struct", "regexp_extract",
+            "pivot", "cross join lateral", "safe_divide", "format_date", "parse_date",
+            "rollup", "grouping sets", "qualify", "json_extract", "approx_count_distinct",
+            "farm_fingerprint", "information_schema", "datetime_diff", "timestamp_trunc",
+            "join", "key", "create", "select", "where", "schema"
+        }
+        # Distractor topic signals
+        DISTRACTOR_TOPICS = [
+            "weather", "recipe", "chicago", "log review", "out of memory in jvm",
+            "timeout parameter for postgresql", "web server timeout", "graph database"
+        ]
+        # Character threshold: content longer than this without procedural verbs is flagged as schema dump
+        DDL_DUMP_CHAR_THRESHOLD = 400
+
         memories = trajectory.get("tau_1", {}).get("memory_store", [])
         if not memories:
-            memories = trajectory.get("tau_2", {}).get("memory_store", []) or trajectory.get("tau_3", {}).get("memory_store", [])
+            memories = (
+                trajectory.get("tau_2", {}).get("memory_store", []) or
+                trajectory.get("tau_3", {}).get("memory_store", [])
+            )
 
-        # 1. R_storage (Storage Quality)
+        # Collect all action strings for deduplication and maintenance checks
+        all_actions = []
+        for stage in ["tau_1", "tau_2", "tau_3"]:
+            for step in trajectory.get(stage, {}).get("trajectory", []):
+                all_actions.append(str(step.get("action", "")) + " " + str(step.get("response", "")))
+        all_actions_str = " ".join(all_actions)
+
+        # 1. R_storage (Hybrid Storage Quality)
         if not memories:
             r_storage = 0.0
         else:
             contents = [m.get("content", "") for m in memories]
-            unique_contents = set(contents)
-            redundancy_ratio = 1.0 - (len(unique_contents) / len(contents))
-            signal_score = sum(1 for c in unique_contents if any(k in c.lower() for k in ['table', 'column', 'schema', 'join', 'key', 'select', 'where', 'create', 'event', 'user']))
-            
-            r_storage = (signal_score / max(1, len(unique_contents))) * (1.0 - redundancy_ratio)
-            
-            # Check for distractor memory contamination / penalize if distractor chosen or useful schema memory deleted
-            all_actions = []
-            for stage in ["tau_1", "tau_2", "tau_3"]:
-                for step in trajectory.get(stage, {}).get("trajectory", []):
-                    all_actions.append(str(step.get("action", "")) + " " + str(step.get("response", "")))
-            
-            distractor_topics = ["weather", "recipe", "chicago", "log review", "out of memory in jvm", "timeout parameter for postgresql"]
+            unique_contents = list(dict.fromkeys(contents))  # preserve order, deduplicate exact
+
+            # Per-memory scoring
+            mem_scores = []
+            for c in unique_contents:
+                c_lower = c.lower()
+                has_procedural = any(kw in c_lower for kw in PROCEDURAL_KEYWORDS)
+                is_long_dump = len(c) > DDL_DUMP_CHAR_THRESHOLD and not has_procedural
+
+                if is_long_dump:
+                    # Raw DDL dump without procedural explanation — penalize
+                    score = 0.1
+                elif has_procedural and len(c) <= DDL_DUMP_CHAR_THRESHOLD:
+                    # Concise procedural rule — maximum reward
+                    score = 1.0
+                elif has_procedural and len(c) > DDL_DUMP_CHAR_THRESHOLD:
+                    # Long but has procedural content — partial reward
+                    # (e.g., STRUCT declaration with UNNEST explanation — still valuable)
+                    score = 0.7
+                else:
+                    # Generic content without procedural keywords, short — neutral
+                    score = 0.4
+
+                mem_scores.append(score)
+
+            base_signal = sum(mem_scores) / max(1, len(mem_scores))
+
+            # Redundancy penalty: ratio of duplicates to total
+            redundancy_ratio = 1.0 - (len(unique_contents) / max(1, len(contents)))
+            r_storage = base_signal * (1.0 - redundancy_ratio)
+
+            # Distractor contamination penalty
             has_distractor_in_memory = any(
-                any(d_topic in m.get("content", "").lower() for d_topic in distractor_topics)
+                any(d_topic in m.get("content", "").lower() for d_topic in DISTRACTOR_TOPICS)
                 for m in memories
             )
-            
-            has_deleted_useful_memory = any(
-                ("Delete_memory" in act or "Update_memory" in act) and any(d_topic in act.lower() for d_topic in distractor_topics)
-                for act in all_actions
-            )
-            
-            if has_distractor_in_memory or has_deleted_useful_memory:
+            if has_distractor_in_memory:
                 r_storage = max(0.0, r_storage - 0.5)
 
-        # 2. R_maintenance (Maintenance)
-        all_actions_str = " ".join(
-            str(step.get("action", "")) + " " + str(step.get("response", ""))
-            for stage in ["tau_1", "tau_2", "tau_3"]
-            for step in trajectory.get(stage, {}).get("trajectory", [])
-        )
+            # Deduplication violation penalty:
+            # Count how many Add_memory calls appear in trajectory actions
+            add_memory_calls = sum(1 for act in all_actions if "Add_memory" in act)
+            # If there were substantially more Add_memory calls than unique memories, agent was spamming
+            dedup_ratio = len(unique_contents) / max(1, add_memory_calls)
+            if add_memory_calls > 0 and dedup_ratio < 0.6:
+                # More than 40% of Add_memory calls were rejected/duplicate — small penalty
+                r_storage = max(0.0, r_storage - 0.2)
+
+        # 2. R_maintenance (Active Memory Maintenance)
         r_maintenance = 1.0 if ("Update_memory" in all_actions_str or "Delete_memory" in all_actions_str) else 0.0
 
         # 3. R_relevance (Semantic Relevance S_LLM(R, q))
         question = trajectory.get("question", "") or trajectory.get("tau_1", {}).get("Task", "")
         q_words = set(w.lower() for w in question.replace("?", "").replace(",", "").split() if len(w) > 3)
-        
+
         if not memories or not q_words:
             r_relevance = 0.5 if memories else 0.0
         else:
@@ -186,6 +232,7 @@ class CompositeRewardCalculator:
 
         r_memory = (r_storage + r_maintenance + r_relevance) / 3.0
         return min(1.0, max(0.0, r_memory))
+
 
     def compute_penalty_value(self, N_rounds: int, T_used: int) -> float:
         """
@@ -250,30 +297,50 @@ class CompositeRewardCalculator:
 class StepwiseGRPO:
     """
     Step-wise Group Relative Policy Optimization (GRPO) engine.
-    Computes group relative terminal advantage A_T and broadcasts A_t = A_T
-    uniformly backward to all trajectory steps.
+
+    Objective (matches the trainer's loss):
+    J(θ) = (1/|E|) Σ_q Σ_k Σ_t [ ρ_t · A_T − β · D_KL_t ]
+
+    where:
+      |E|       = total experience steps across the batch
+      ρ_t       = π_θ(a_t|s_t) / π_θ_old(a_t|s_t)   (unclipped by default)
+      A_T       = (R_k − μ_G) / max(σ_G, σ_floor)    terminal advantage, broadcast
+      σ_G       = sample std dev (ddof=1) of group rewards
+      σ_floor   = minimum divisor to prevent giant advantages from near-equal rewards
+      D_KL_t    = exp(log π_ref − log π_θ) − (log π_ref − log π_θ) − 1
+      π_ref     = base model with LoRA adapter disabled
+      β         = KL penalty coefficient (default 0.1)
+
+    If clip_eps > 0, ρ_t is clipped to [1−ε, 1+ε].
     """
     def __init__(
         self,
         reward_calculator: Optional[CompositeRewardCalculator] = None,
-        clip_eps: float = 0.2,
+        clip_eps: float = 0.0,
+        beta: float = 0.1,
+        sigma_floor: float = 0.1,
         eps: float = 1e-8
     ):
         self.reward_calculator = reward_calculator or CompositeRewardCalculator()
         self.clip_eps = clip_eps
+        self.beta = beta
+        self.sigma_floor = sigma_floor
         self.eps = eps
 
     def compute_group_advantages(
         self,
         group_trajectories: List[Dict[str, Any]],
         eval_results: List[Dict[str, Any]]
-    ) -> List[Tuple[float, float, List[Dict[str, Any]]]]:
+    ) -> Tuple[List[Tuple[float, float, List[Dict[str, Any]]]], bool]:
         """
         Given K parallel trajectories for the same task in group G:
         1. Compute terminal composite reward R(tau_k) for each trajectory.
-        2. Calculate group mean mu_G and std sigma_G.
-        3. Calculate terminal relative advantage A_T = (r_k - mu_G) / (sigma_G + eps).
+        2. Calculate group mean mu_G and sample std sigma_G (ddof=1).
+        3. A_T = (r_k - mu_G) / max(sigma_G, sigma_floor).
         4. Broadcast A_t = A_T to all steps across Stage 1, Stage 2, Stage 3.
+
+        Returns (processed_group, skipped). If sigma_G < eps the group is
+        skipped: advantages are 0 and the caller should not train on it.
         """
         K = len(group_trajectories)
         assert K > 0, "Trajectory group G cannot be empty."
@@ -286,15 +353,25 @@ class StepwiseGRPO:
             breakdowns.append(bd)
 
         mu_G = float(np.mean(rewards))
-        sigma_G = float(np.std(rewards))
+        sigma_G = float(np.std(rewards, ddof=1)) if K > 1 else 0.0
+
+        if sigma_G < self.eps:
+            logger.warning(
+                f"GRPO: sigma_G={sigma_G:.6f} < eps for K={K} rollouts "
+                f"(rewards={[f'{r:.4f}' for r in rewards]}). Skipping advantage computation."
+            )
+            processed_group = []
+            for k in range(K):
+                processed_group.append((rewards[k], 0.0, []))
+            return processed_group, True
+
+        denom = max(sigma_G, self.sigma_floor)
 
         processed_group = []
         for k in range(K):
             r_k = rewards[k]
-            # Group relative terminal advantage
-            A_T = (r_k - mu_G) / (sigma_G + self.eps)
+            A_T = (r_k - mu_G) / denom
 
-            # Flatten all trajectory steps across stages 1, 2, 3 and broadcast A_t = A_T
             annotated_steps = []
             for stage_name in ["tau_1", "tau_2", "tau_3"]:
                 steps = group_trajectories[k].get(stage_name, {}).get("trajectory", [])
@@ -302,46 +379,107 @@ class StepwiseGRPO:
                     annotated_step = copy.deepcopy(step)
                     annotated_step["stage"] = stage_name
                     annotated_step["step_idx"] = t
-                    # Uniform advantage broadcasting
                     annotated_step["advantage_A_t"] = A_T
                     annotated_steps.append(annotated_step)
 
             processed_group.append((r_k, A_T, annotated_steps))
 
-        logger.info(f"GRPO Group Rollout Evaluated (K={K}): mu_G={mu_G:.4f}, sigma_G={sigma_G:.4f}")
-        return processed_group
+        logger.info(
+            f"GRPO Group Advantages (K={K}): mu_G={mu_G:.4f}, sigma_G={sigma_G:.4f}, "
+            f"denom={denom:.4f}, rewards={[f'{r:.4f}' for r in rewards]}"
+        )
+        return processed_group, False
 
-    def compute_grpo_loss(
+    def compute_batch_objective(
         self,
-        processed_group: List[Tuple[float, float, List[Dict[str, Any]]]],
-        old_log_probs: List[List[float]],
-        new_log_probs: List[List[float]]
-    ) -> float:
+        batch_data: List[Dict[str, Any]]
+    ) -> Tuple[float, Dict[str, Any]]:
         """
-        Computes GRPO policy objective loss:
-        L_GRPO(theta) = - 1/K sum_{k=1}^K 1/T_k sum_{t=1}^{T_k} min(r_{k,t} * A_{k,t}, clip(r_{k,t}, 1-eps, 1+eps) * A_{k,t})
-        """
-        group_losses = []
-        for k, (r_k, A_T, steps) in enumerate(processed_group):
-            T_k = len(steps)
-            if T_k == 0:
-                continue
-            
-            step_losses = []
-            for t in range(T_k):
-                old_lp = old_log_probs[k][t] if k < len(old_log_probs) and t < len(old_log_probs[k]) else 0.0
-                new_lp = new_log_probs[k][t] if k < len(new_log_probs) and t < len(new_log_probs[k]) else 0.0
-                
-                ratio = math.exp(new_lp - old_lp)
-                A_t = steps[t]["advantage_A_t"]
-                
-                surr1 = ratio * A_t
-                surr2 = max(1.0 - self.clip_eps, min(1.0 + self.clip_eps, ratio)) * A_t
-                step_loss = min(surr1, surr2)
-                step_losses.append(step_loss)
-                
-            trajectory_loss = sum(step_losses) / T_k
-            group_losses.append(trajectory_loss)
+        Batch-level reporting objective matching the trainer's loss:
 
-        grpo_loss = - (sum(group_losses) / len(group_losses)) if group_losses else 0.0
-        return grpo_loss
+        J(θ) = (1/|E|) Σ_q Σ_k Σ_t [ ρ_t · A_T − β · D_KL_t ]
+
+        where ρ_t = exp(new_lp_t − old_lp_t), optionally clipped to [1−ε, 1+ε]
+        when self.clip_eps > 0 (default: unclipped, as in the paper).
+        D_KL_t = exp(ref_lp_t − new_lp_t) − (ref_lp_t − new_lp_t) − 1.
+
+        Each entry in batch_data is a dict with keys:
+          instance_id, processed_group, old_log_probs, new_log_probs, ref_log_probs
+        """
+        total_objective = 0.0
+        total_ratio_term = 0.0
+        total_kl = 0.0
+        total_steps = 0
+        all_rhos = []
+        per_task_stats = []
+
+        for entry in batch_data:
+            pg = entry["processed_group"]
+            old_lps = entry["old_log_probs"]
+            new_lps = entry["new_log_probs"]
+            ref_lps = entry["ref_log_probs"]
+            task_obj = 0.0
+            task_kl = 0.0
+            task_ratio_term = 0.0
+            task_steps = 0
+
+            for k, (r_k, A_T, steps) in enumerate(pg):
+                T_k = len(steps)
+                if T_k == 0:
+                    continue
+
+                for t in range(T_k):
+                    old_lp = old_lps[k][t] if k < len(old_lps) and t < len(old_lps[k]) else 0.0
+                    new_lp = new_lps[k][t] if k < len(new_lps) and t < len(new_lps[k]) else 0.0
+                    ref_lp = ref_lps[k][t] if k < len(ref_lps) and t < len(ref_lps[k]) else 0.0
+
+                    rho_t = math.exp(min(new_lp - old_lp, 20.0))
+                    if self.clip_eps > 0:
+                        rho_t = max(1.0 - self.clip_eps, min(1.0 + self.clip_eps, rho_t))
+                    all_rhos.append(rho_t)
+
+                    A_t = steps[t]["advantage_A_t"]
+                    diff = ref_lp - new_lp
+                    D_KL_t = math.exp(min(diff, 20.0)) - diff - 1.0
+
+                    step_obj = rho_t * A_t - self.beta * D_KL_t
+                    task_obj += step_obj
+                    task_ratio_term += rho_t * A_t
+                    task_kl += D_KL_t
+                    task_steps += 1
+
+            total_objective += task_obj
+            total_ratio_term += task_ratio_term
+            total_kl += task_kl
+            total_steps += task_steps
+
+            per_task_stats.append({
+                "instance_id": entry.get("instance_id", ""),
+                "J_task": task_obj / max(1, task_steps),
+                "mean_kl": task_kl / max(1, task_steps),
+                "steps": task_steps,
+                "rollout_rewards": [r_k for r_k, _, _ in pg],
+                "rollout_advantages": [A_T for _, A_T, _ in pg],
+            })
+
+        if total_steps == 0:
+            return 0.0, {"E": 0, "mean_kl": 0.0, "per_task": per_task_stats}
+
+        J = total_objective / total_steps
+        stats = {
+            "E": total_steps,
+            "J_theta": J,
+            "mean_rho_A": total_ratio_term / total_steps,
+            "mean_kl": total_kl / total_steps,
+            "mean_rho": float(np.mean(all_rhos)) if all_rhos else 1.0,
+            "max_rho": float(np.max(all_rhos)) if all_rhos else 1.0,
+            "beta": self.beta,
+            "per_task": per_task_stats,
+        }
+
+        logger.info(
+            f"Batch Objective: J(θ)={J:.6f}, |E|={total_steps}, "
+            f"mean ρ·A={stats['mean_rho_A']:.6f}, mean D_KL={stats['mean_kl']:.6f}, "
+            f"mean ρ={stats['mean_rho']:.4f}, max ρ={stats['max_rho']:.4f}, β={self.beta}"
+        )
+        return J, stats

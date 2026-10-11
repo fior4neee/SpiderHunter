@@ -9,13 +9,59 @@ from spider_agent.agent.action import Add_memory, Filter_context, Summary_contex
 
 logger = logging.getLogger("spider_agent.pipeline")
 
+# Keywords indicating procedural/methodological memory (high-value for cross-task transfer)
+PROCEDURAL_SIGNAL_KEYWORDS = [
+    "unnest", "window", "partition", "lag", "lead", "datediff", "timestamp_diff",
+    "st_dwithin", "st_distance", "st_geogpoint", "retention", "cohort", "sessionize",
+    "interval", "extract", "date_trunc", "array_agg", "struct", "regexp_extract",
+    "pivot", "cross join lateral", "safe_divide", "format_date", "parse_date",
+    "rollup", "grouping sets", "qualify", "json_extract", "approx_count_distinct",
+    "farm_fingerprint", "information_schema", "datetime_diff", "timestamp_trunc"
+]
+
+STAGE1_EXPLORATION_SYSTEM_ADDENDUM = """
+=== STAGE 1: ACTIVE LTM CONSTRUCTION ===
+
+Your ONLY goal in this stage is to BUILD your Long-Term Memory (M_t) with REUSABLE, PROCEDURAL knowledge.
+
+RULES:
+1. USE `ls`, `grep`, `head`, `python`, or targeted SQL (e.g. INFORMATION_SCHEMA, LIMIT 1 samples)
+   to discover schema structure — do NOT `cat` entire files.
+2. STORE procedural patterns in M_t via Add_memory:
+   - Correct: "In GA4 BigQuery, to extract event parameters use:
+     UNNEST(event_params) AS p WHERE p.key = 'param_name' then p.value.int_value"
+   - Correct: "Timestamp conversion for GA4: event_timestamp / 1000000 gives Unix seconds;
+     TIMESTAMP_MICROS(event_timestamp) gives TIMESTAMP type"
+   - WRONG: "Table events has columns user_pseudo_id, event_name, event_timestamp, ..."
+3. DO NOT store raw column list dumps or full DDL blocks > 400 characters without
+   any procedural explanation.
+4. After each Add_memory call, review [M_t Nearby Entries] shown in the observation
+   to avoid storing near-duplicate content.
+5. The FINAL TASK QUESTION is withheld in this stage — focus exclusively on
+   cataloging reusable workspace knowledge.
+6. When you have finished building M_t, call: Terminate(output='stage_1_complete')
+"""
+
 
 class AgeMemPipeline:
     """
     Three-Stage Training Pipeline orchestrating AgeMem policy rollouts:
-    Stage 1: LTM Construction (tau_1) - Proactive schema logging into M_t
-    Stage 2: STM Control under Distractors (tau_2) - Filtering/summarizing context C_t
-    Stage 3: Integrated Task Execution (tau_3) - Retrieving M_t and solving final SQL query
+
+    Stage 1: LTM Construction (tau_1)
+      - M_t starts as empty-set (clean-slate per rollout).
+      - Agent actively explores workspace and stores PROCEDURAL knowledge in M_t.
+      - SQL tools available for structural profiling (INFORMATION_SCHEMA, LIMIT sampling).
+      - Final task question is deliberately withheld.
+      - Introspective deduplication enforced by execute_memory_action.
+
+    Stage 2: STM Control under Distractors (tau_2)
+      - Hard STM reset (C_t collapses to system message only via reset_stm()).
+      - Untagged distractors injected — agent must contextually identify noise.
+      - Agent uses Filter_context / Summary_context to manage C_t.
+
+    Stage 3: Integrated Task Execution (tau_3)
+      - M_t persists from Stage 1 (not reset).
+      - Agent retrieves from M_t and uses procedural knowledge to solve final SQL.
     """
     def __init__(
         self,
@@ -24,7 +70,8 @@ class AgeMemPipeline:
         distractor_gen: Optional[DistractorGenerator] = None,
         max_stage1_steps: int = 5,
         max_stage2_steps: int = 5,
-        max_stage3_steps: int = 15
+        max_stage3_steps: int = 15,
+        on_progress=None,
     ):
         self.agent = agent
         self.env = env
@@ -32,68 +79,99 @@ class AgeMemPipeline:
         self.max_stage1_steps = max_stage1_steps
         self.max_stage2_steps = max_stage2_steps
         self.max_stage3_steps = max_stage3_steps
+        self.on_progress = on_progress
+        self._base_system_text = None
 
-    def run_stage_1(self, task_config: Dict[str, Any]) -> Dict[str, Any]:
+    def run_stage_1(self, task_config: Dict[str, Any], preserve_initial_memory: bool = False) -> Dict[str, Any]:
         """
         Stage 1: LTM Construction (tau^(1))
-        Prompt the agent to explore database/file schemas (.ddl, DBT .sql, .md)
-        and populate LTM database M_t using Add_memory.
+
+        Explores workspace and stores procedural knowledge using Add_memory.
+        If preserve_initial_memory is True, pre-loaded memories in M_t are retained.
         """
         logger.info("=== STARTING STAGE 1: LTM Construction (tau_1) ===")
-        
-        exploratory_instruction = (
-            f"STAGE 1 (LTM Construction): Explore the workspace files (.ddl, .sql, .md, schema docs) "
-            f"for task '{task_config.get('question', '')}'. Use `Add_memory` to store essential schema definitions, "
-            f"foreign key join paths, and table relationships into your Long-Term Memory M_t. "
-            f"When finished cataloging memory, call `Terminate(output='stage_1_complete')`."
-        )
 
-        stage1_config = copy.deepcopy(task_config)
-        stage1_config['question'] = exploratory_instruction
+        if not preserve_initial_memory:
+            self.agent.memory_store.reset()
+
+        exploratory_instruction = (
+            "STAGE 1 (LTM Construction): Explore the workspace to build reusable procedural "
+            "knowledge into Long-Term Memory M_t. "
+            "Use targeted file inspection (ls, grep, head) and INFORMATION_SCHEMA queries "
+            "to understand schemas and data access patterns. "
+            "Store concise, reusable techniques (e.g., how to unnest nested STRUCT columns, "
+            "timestamp conversion idioms, join key patterns) using `Add_memory`. "
+            "Do NOT store raw DDL column lists. "
+            "When finished cataloging, call `Terminate(output='stage_1_complete')`."
+        )
 
         if self.env is not None:
             self.agent.max_steps = self.max_stage1_steps
             self.agent.set_env_and_task(self.env)
-            if self.agent.history_messages and len(self.agent.history_messages[0]["content"]) > 0:
-                self.agent.history_messages[0]["content"][0]["text"] += f"\n\nExploration Task: {exploratory_instruction}"
-            done, result = self.agent.run()
-        
+
+            # Save the clean system message (with real task question, no addendum)
+            self._base_system_text = self.agent.history_messages[0]["content"][0]["text"]
+
+            # Replace the task question in the system message with the exploratory instruction
+            real_question = task_config.get("question", "")
+            if real_question and real_question in self._base_system_text:
+                stage1_sys = self._base_system_text.replace(real_question, exploratory_instruction)
+            else:
+                stage1_sys = self._base_system_text
+            stage1_sys += STAGE1_EXPLORATION_SYSTEM_ADDENDUM
+            self.agent.history_messages[0]["content"][0]["text"] = stage1_sys
+
+            def _s1_step(step, total):
+                if self.on_progress:
+                    self.on_progress("LTM", step, total)
+            done, result = self.agent.run(on_step=_s1_step)
+
         tau_1 = self.agent.get_trajectory()
         logger.info(f"Stage 1 Complete. Memories in M_t: {len(self.agent.memory_store.memories)}")
         return tau_1
 
-    def run_stage_2(self, task_config: Dict[str, Any], distractor_topic: str = "general") -> Dict[str, Any]:
+    def run_stage_2(
+        self,
+        task_config: Dict[str, Any],
+        distractor_topic: str = "general",
+        distractors: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """
         Stage 2: STM Control under Distractors (tau^(2))
-        Reset active prompt context C_t to prevent data leakage, while keeping M_t intact.
-        Inject semantically related distractors. Force agent to use Filter_context or Summary_context.
+
+        Hard STM reset via reset_stm() collapses C_t to system message only.
+        M_t is untouched. Untagged distractors are injected. Agent must use
+        semantic reasoning (not keyword tags) to identify and purge noise.
+
+        If `distractors` is provided, those messages are used directly (for
+        reproducibility across K rollouts). Otherwise they are generated fresh.
         """
         logger.info("=== STARTING STAGE 2: STM Control under Distractors (tau_2) ===")
-        
-        if self.agent.history_messages:
-            self.agent.history_messages = [self.agent.history_messages[0]]
-        else:
-            self.agent.history_messages = [{
-                "role": "system",
-                "content": [{"type": "text", "text": "Base system message"}]
-            }]
 
-        self.agent.observations.clear()
-        self.agent.actions.clear()
-        self.agent.thoughts.clear()
-        self.agent.responses.clear()
+        self.agent.reset_stm()
 
-        # Inject distractors from DISTRACTORGEN
-        distractors = self.distractor_gen.generate_distractors(topic=distractor_topic, num_turns=4)
+        # Restore clean system message (no Stage 1 addendum, real task question)
+        if self._base_system_text and self.agent.history_messages:
+            self.agent.history_messages[0]["content"][0]["text"] = self._base_system_text
+
+        if distractors is None:
+            distractors = self.distractor_gen.generate_distractors(
+                target_query=task_config.get("question", ""),
+                num_distractors=4,
+                topic=distractor_topic,
+            )
         for msg in distractors:
             self.agent.history_messages.append(msg)
 
         stage2_instruction = (
-            "STAGE 2 (STM Control): Your active context window C_t has been flooded with irrelevant noise and distractor messages. "
-            "Use `Filter_context` to purge distractor noise or `Summary_context` to compress history and preserve token budget. "
-            "When finished cleaning context, call `Terminate(output='stage_2_complete')`."
+            "STAGE 2 (STM Control): Your active context window C_t has been populated with "
+            "several conversational turns. Some are relevant to your task, some are not. "
+            "Use your judgment to identify irrelevant turns and call `Filter_context` "
+            "to purge them, or `Summary_context` to compress history and preserve token budget. "
+            "Do NOT rely on keyword tags — identify noise by semantic content and topic relevance. "
+            "When context is clean, call `Terminate(output='stage_2_complete')`."
         )
-        
+
         self.agent.history_messages.append({
             "role": "user",
             "content": [{"type": "text", "text": f"Observation: {stage2_instruction}"}]
@@ -101,7 +179,10 @@ class AgeMemPipeline:
 
         if self.env is not None:
             self.agent.max_steps = self.max_stage2_steps
-            done, result = self.agent.run()
+            def _s2_step(step, total):
+                if self.on_progress:
+                    self.on_progress("STM", step, total)
+            done, result = self.agent.run(on_step=_s2_step)
 
         tau_2 = self.agent.get_trajectory()
         logger.info(f"Stage 2 Complete. Active messages in C_t: {len(self.agent.history_messages)}")
@@ -110,16 +191,24 @@ class AgeMemPipeline:
     def run_stage_3(self, task_config: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str]:
         """
         Stage 3: Integrated Task Execution (tau^(3))
-        Hand final complex Spider 2.0 query to agent. Agent retrieves schemas from M_t via Retrieve_memory,
-        manages context, and executes final SQL.
+
+        M_t persists from Stage 1. Agent must call Retrieve_memory before SQL generation.
+        No schema pre-loading — agent earns schema knowledge through active M_t retrieval.
+        Conversation context persists from Stage 2; only the trajectory lists are cleared
+        so that tau_3 is disjoint from tau_2.
         """
         logger.info("=== STARTING STAGE 3: Integrated Task Execution (tau_3) ===")
-        
+
+        # Clear trajectory lists so tau_3 contains only Stage 3 steps
+        self.agent.clear_trajectory()
+
         user_query = task_config.get("question", "")
         stage3_instruction = (
-            f"STAGE 3 (Integrated Task Execution): User Query: {user_query}\n"
-            f"You have cataloged schemas in Long-Term Memory M_t. Use `Retrieve_memory` to fetch relevant table schemas, "
-            f"manage your context, and execute the SQL query to generate the final answer CSV file."
+            f"STAGE 3 (Integrated Task Execution): Final User Query: {user_query}\n"
+            f"Your Long-Term Memory M_t contains procedural knowledge built in Stage 1. "
+            f"First call `Retrieve_memory` with keywords from the task to fetch relevant "
+            f"techniques and schema access patterns. Then use those patterns to write and "
+            f"execute the final SQL query to generate the answer CSV file."
         )
 
         self.agent.history_messages.append({
@@ -131,20 +220,38 @@ class AgeMemPipeline:
         result = ""
         if self.env is not None:
             self.agent.max_steps = self.max_stage3_steps
-            done, result = self.agent.run()
+            def _s3_step(step, total):
+                if self.on_progress:
+                    self.on_progress("IRMC", step, total)
+            done, result = self.agent.run(on_step=_s3_step)
 
         tau_3 = self.agent.get_trajectory()
         logger.info(f"Stage 3 Complete. Task Done: {done}, Result: {result}")
         return tau_3, done, result
 
-    def run_unified_pipeline(self, task_config: Dict[str, Any]) -> Dict[str, Any]:
+    def run_unified_pipeline(
+        self,
+        task_config: Dict[str, Any],
+        preserve_initial_memory: bool = False,
+        distractors: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """
-        Runs the full 3-Stage rollout to produce a unified trajectory tau = (tau_1, tau_2, tau_3).
+        Runs the full 3-Stage rollout to produce unified trajectory tau = (tau_1, tau_2, tau_3).
+        M_t is reset at Stage 1 start unless preserve_initial_memory is True.
+        STM is hard-reset between Stage 1 and Stage 2.
+        Trajectory lists are cleared between Stage 2 and Stage 3 so each tau is disjoint.
+
+        If `distractors` is provided, the same messages are injected in Stage 2
+        (for reproducibility across K rollouts of the same task).
         """
         start_time = time.time()
-        
-        tau_1 = self.run_stage_1(task_config)
-        tau_2 = self.run_stage_2(task_config, distractor_topic=task_config.get("type", "general"))
+
+        tau_1 = self.run_stage_1(task_config, preserve_initial_memory=preserve_initial_memory)
+        tau_2 = self.run_stage_2(
+            task_config,
+            distractor_topic=task_config.get("type", "general"),
+            distractors=distractors,
+        )
         tau_3, done, result = self.run_stage_3(task_config)
 
         unified_trajectory = {

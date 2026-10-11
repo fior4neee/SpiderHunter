@@ -20,10 +20,167 @@ import signal
 logger = logging.getLogger("api-llms")
 
 
+def _flatten_messages_for_vllm(messages):
+    """
+    Converts the multi-modal message format used throughout the codebase
+    (content: [{"type": "text", "text": "..."}]) to plain string content
+    that text-only vLLM models expect.
+    """
+    flat = []
+    for msg in messages:
+        role = msg["role"]
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            content = "\n".join(text_parts)
+        flat.append({"role": role, "content": content})
+    return flat
+
+
 def call_llm(payload):
     model = payload["model"]
     stop = ["Observation:","\n\n\n\n","\n \n \n"]
-    if model.startswith("gpt"):
+
+    if model.startswith("local/"):
+        local_model_name = model[len("local/"):]
+        local_base_url = os.environ.get("LOCAL_API_BASE", "https://localhost:8000")
+        endpoint = f"{local_base_url}/v1/chat/completions"
+
+        flat_messages = _flatten_messages_for_vllm(payload["messages"])
+        local_max_tokens = payload.get("max_tokens", 16384)
+        request_body = {
+            "model": local_model_name,
+            "messages": flat_messages,
+            "max_tokens": local_max_tokens,
+            "temperature": payload.get("temperature", 0.5),
+            "top_p": payload.get("top_p", 0.9),
+            "stop": stop,
+            "stream": True,
+        }
+
+        api_key = os.environ.get("LOCAL_API_KEY")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        logger.info("Generating content with local model (streaming): %s at %s (max_tokens capped to %d)", local_model_name, local_base_url, local_max_tokens)
+
+        for i in range(3):
+            try:
+                response = requests.post(endpoint, json=request_body, headers=headers, timeout=600, stream=True)
+                response.raise_for_status()
+
+                output_message = ""
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    line = line.decode("utf-8")
+                    if not line.startswith("data: "):
+                        continue
+                    data = line[6:]
+                    if data.strip() == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk["choices"][0].get("delta", {})
+                        if "content" in delta:
+                            output_message += delta["content"]
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+
+                    hit_stop = False
+                    for s in stop:
+                        idx = output_message.find(s)
+                        if idx != -1:
+                            output_message = output_message[:idx]
+                            hit_stop = True
+                            break
+                    if hit_stop:
+                        break
+
+                output_message = re.sub(r"<think>.*?</think>\s*", "", output_message, flags=re.DOTALL)
+                return True, output_message.strip(), None
+            except Exception as e:
+                logger.error("Local model call failed: %s", e)
+                if hasattr(e, "response") and e.response is not None:
+                    try:
+                        error_info = e.response.json()
+                        code_value = error_info.get("error", {}).get("code", "unknown_error")
+                        if code_value == "context_length_exceeded":
+                            logger.warning("Context length exceeded — returning immediately (no retry)")
+                            return False, code_value, None
+                    except Exception:
+                        pass
+                if i < 2:
+                    logger.error("Retrying (%d/3)...", i + 1)
+                    time.sleep(4 * (2 ** (i + 1)))
+        return False, "unknown_error", None
+
+    elif model.startswith("vllm/"):
+        vllm_model_name = model[len("vllm/"):]
+        vllm_base_url = os.environ.get("VLLM_API_BASE", "http://192.168.102.3:8000")
+        endpoint = f"{vllm_base_url}/v1/chat/completions"
+
+        flat_messages = _flatten_messages_for_vllm(payload["messages"])
+        vllm_max_tokens = payload.get("max_tokens", 16384)
+        max_model_len = int(os.environ.get("VLLM_MAX_MODEL_LEN", "32768"))
+        prompt_est = sum(len(m.get("content", "")) for m in flat_messages) // 3
+        if prompt_est + vllm_max_tokens > max_model_len:
+            capped = max(512, max_model_len - prompt_est)
+            logger.warning(
+                "Prompt ~%d + max_tokens %d > max_model_len %d; capping max_tokens to %d",
+                prompt_est, vllm_max_tokens, max_model_len, capped,
+            )
+            vllm_max_tokens = capped
+        request_body = {
+            "model": vllm_model_name,
+            "messages": flat_messages,
+            "max_tokens": vllm_max_tokens,
+            "temperature": payload.get("temperature", 0.5),
+            "top_p": payload.get("top_p", 0.9),
+            "stop": stop,
+            "logprobs": True,
+            "top_logprobs": 1,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+        logger.info("Generating content with vLLM model: %s at %s (max_tokens=%d)", vllm_model_name, vllm_base_url, vllm_max_tokens)
+
+        for i in range(3):
+            try:
+                response = requests.post(endpoint, json=request_body, timeout=300)
+                response.raise_for_status()
+                resp_json = response.json()
+                choice = resp_json["choices"][0]
+                output_message = choice["message"]["content"]
+                output_message = re.sub(r"<think>.*?</think>\s*", "", output_message, flags=re.DOTALL)
+
+                seq_logprob = None
+                if choice.get("logprobs") and choice["logprobs"].get("content"):
+                    token_logprobs = [t["logprob"] for t in choice["logprobs"]["content"] if t.get("logprob") is not None]
+                    if token_logprobs:
+                        seq_logprob = sum(token_logprobs)
+
+                return True, output_message, seq_logprob
+            except Exception as e:
+                logger.error("vLLM call failed: %s", e)
+                if hasattr(e, "response") and e.response is not None:
+                    try:
+                        error_body = e.response.text
+                        logger.error("vLLM error body: %s", error_body[:500])
+                        error_info = e.response.json()
+                        code_value = error_info.get("error", {}).get("code", "unknown_error")
+                        if code_value == "context_length_exceeded":
+                            logger.warning("Context length exceeded — returning immediately (no retry)")
+                            return False, code_value, None
+                    except Exception:
+                        pass
+                if i < 2:
+                    logger.error("Retrying (%d/3)...", i + 1)
+                    time.sleep(4 * (2 ** (i + 1)))
+        return False, "unknown_error", None
+
+    elif model.startswith("gpt"):
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"

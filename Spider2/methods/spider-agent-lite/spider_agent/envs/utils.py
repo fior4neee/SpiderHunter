@@ -2,6 +2,7 @@ import signal
 import os
 import hashlib
 import shutil
+import threading
 from typing import Dict
 import os
 import pandas as pd
@@ -30,7 +31,7 @@ def is_file_valid(file_path):
         return True, None
     except Exception as e:
         return False, str(e)
-        
+
 class timeout:
     def __init__(self, seconds=TIMEOUT_DURATION, error_message="Timeout"):
         self.seconds = seconds
@@ -40,11 +41,13 @@ class timeout:
         raise TimeoutError(self.error_message)
 
     def __enter__(self):
-        signal.signal(signal.SIGALRM, self.handle_timeout)
-        signal.alarm(self.seconds)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGALRM, self.handle_timeout)
+            signal.alarm(self.seconds)
 
     def __exit__(self, type, value, traceback):
-        signal.alarm(0)
+        if threading.current_thread() is threading.main_thread():
+            signal.alarm(0)
 
 
 def delete_files_in_folder(folder_path):

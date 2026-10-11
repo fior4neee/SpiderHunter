@@ -65,8 +65,13 @@ def config() -> argparse.Namespace:
     
     # example config
     parser.add_argument("--test_path","-t", type=str, default="./examples/spider2-lite.jsonl")
+    parser.add_argument("--dataset_path", type=str, default=None, help="Alias for --test_path (matches run_agemem_training.py interface)")
     parser.add_argument("--example_index", "-i", type=str, default="all", help="index range of the examples to run, e.g., '0-10', '2,3', 'all'")
     parser.add_argument("--example_name", "-n", type=str, default="", help="name of the example to run")
+    parser.add_argument("--task_id", type=str, default=None, help="Comma-separated task instance IDs to run (matches run_agemem_training.py interface)")
+    parser.add_argument("--sample", type=str, default=None, help="Stratified random sample by difficulty: easy,medium,hard counts (e.g. '4,3,3' = 4 easy + 3 medium + 3 hard)")
+    parser.add_argument("--no_sf", action="store_true", default=False, help="Filter out all Snowflake tasks (instance_id containing 'sf')")
+    parser.add_argument("--home_local", action="store_true", default=False, help="Route model through home PC via Cloudflare tunnel (spiderhunter.stream). Without this flag, non-API models are routed to vast.ai GPU.")
     parser.add_argument("--overwriting", action="store_true", default=False)
     parser.add_argument("--retry_failed", action="store_true", default=False)
 
@@ -80,6 +85,20 @@ def config() -> argparse.Namespace:
     
     
     args = parser.parse_args()
+
+    if args.dataset_path:
+        args.test_path = args.dataset_path
+
+    API_PREFIXES = ("gpt", "o1", "claude", "azure", "mixtral", "deepseek",
+                    "codellama", "mistralai", "gemini")
+    if args.home_local:
+        os.environ.setdefault("LOCAL_API_BASE", "https://spiderhunter.stream")
+        os.environ.setdefault("LOCAL_TRAIN_BASE", "https://spiderhunter.stream")
+        if not args.model.startswith("local/"):
+            args.model = f"local/{args.model}"
+    elif not args.model.startswith(API_PREFIXES) and not args.model.startswith(("local/", "vllm/")):
+        if not args.model.startswith("local/"):
+            args.model = f"local/{args.model}"
 
     return args
 
@@ -127,8 +146,36 @@ def test(
     with open(args.test_path, "r") as f:
         task_configs = [json.loads(line) for line in f]
 
-        
-    if args.example_name != "":
+    if args.no_sf:
+        before = len(task_configs)
+        task_configs = [t for t in task_configs if "sf" not in t.get("instance_id", t.get("id", ""))]
+        logger.info(f"--no_sf: filtered out {before - len(task_configs)} Snowflake tasks ({len(task_configs)} remaining)")
+
+    if args.sample:
+        counts = [int(x) for x in args.sample.split(",")]
+        assert len(counts) == 3, "--sample requires exactly 3 values: easy,medium,hard (e.g. '4,3,3')"
+        n_easy, n_med, n_hard = counts
+        by_diff = {"easy": [], "medium": [], "hard": []}
+        for t in task_configs:
+            d = t.get("difficulty")
+            if d in by_diff:
+                by_diff[d].append(t)
+        sampled = []
+        for label, n in [("easy", n_easy), ("medium", n_med), ("hard", n_hard)]:
+            pool = by_diff[label]
+            if n > len(pool):
+                logger.warning(f"Requested {n} {label} tasks but only {len(pool)} available, using all")
+                sampled.extend(pool)
+            else:
+                sampled.extend(random.sample(pool, n))
+        random.shuffle(sampled)
+        task_configs = sampled
+        logger.info(f"Sampled {len(task_configs)} tasks by difficulty: {n_easy} easy, {n_med} medium, {n_hard} hard")
+        logger.info(f"Task IDs: {[t['instance_id'] for t in task_configs]}")
+    elif args.task_id:
+        id_set = set(args.task_id.split(","))
+        task_configs = [task for task in task_configs if task.get("instance_id", task.get("id")) in id_set]
+    elif args.example_name != "":
         task_configs = [task for task in task_configs if args.example_name in task["id"]]
     else:
         if args.example_index != "all":

@@ -30,7 +30,7 @@ class PromptAgent:
     def __init__(
         self,
         model="gpt-4",
-        max_tokens=1500,
+        max_tokens=16384,
         top_p=0.9,
         temperature=0.5,
         max_memory_length=10,
@@ -48,6 +48,7 @@ class PromptAgent:
         self.responses = []
         self.actions = []
         self.observations = []
+        self.logprobs = []
         self.system_message = ""
         self.history_messages = []
         self.env = None
@@ -57,7 +58,29 @@ class PromptAgent:
 
         # AgeMem Memory Store & Context Manager
         self.memory_store = MemoryStore()
-        self.context_manager = ContextManager()
+        self.context_manager = ContextManager(embedder=self.memory_store.embedder)
+
+        # Training data: (flattened_messages, response) pairs for GRPO
+        self.training_steps = []
+
+    def clear_trajectory(self):
+        """Clear recorded trajectory data without touching history_messages or memory store.
+        Used between stages so each stage's get_trajectory() returns only its own steps."""
+        self.observations.clear()
+        self.actions.clear()
+        self.thoughts.clear()
+        self.responses.clear()
+        self.logprobs.clear()
+        self.training_steps.clear()
+
+    def reset_stm(self):
+        """
+        Hard-reset Short-Term Memory (STM) at Stage 1 -> Stage 2 boundary.
+        Collapses C_t to only the system message. M_t is NOT touched.
+        """
+        self.history_messages = ContextManager.reset(self.history_messages)
+        self.clear_trajectory()
+        logger.info("reset_stm(): STM cleared. M_t persists across stage boundary.")
         
     def set_env_and_task(self, env: Spider_Agent_Env):
         self.env = env
@@ -65,6 +88,8 @@ class PromptAgent:
         self.responses = []
         self.actions = []
         self.observations = []
+        self.logprobs = []
+        self.training_steps = []
         self.codes = []
         self.history_messages = []
         self.instruction = self.env.task_config['question']
@@ -72,13 +97,13 @@ class PromptAgent:
         # Include base domain actions + memory actions
         base_actions = []
         if self.env.task_config['type'] == 'Bigquery':
-            base_actions = [Bash, Terminate, BIGQUERY_EXEC_SQL, CreateFile, EditFile]
+            base_actions = [Bash, CreateFile, EditFile, BIGQUERY_EXEC_SQL, Terminate]
         elif self.env.task_config['type'] == 'Snowflake':
-            base_actions = [Bash, Terminate, SNOWFLAKE_EXEC_SQL, CreateFile, EditFile]
+            base_actions = [Bash, CreateFile, EditFile, SNOWFLAKE_EXEC_SQL, Terminate]
         elif self.env.task_config['type'] in ['Local', 'DBT']:
-            base_actions = [Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL]
+            base_actions = [Bash, CreateFile, EditFile, LOCAL_DB_SQL, Terminate]
         else:
-            base_actions = [Bash, Terminate, CreateFile, EditFile]
+            base_actions = [Bash, CreateFile, EditFile, Terminate]
 
         self._AVAILABLE_ACTION_CLASSES = base_actions + MEMORY_ACTION_CLASSES
         action_space = "".join([action_cls.get_action_description() for action_cls in self._AVAILABLE_ACTION_CLASSES])
@@ -110,12 +135,34 @@ class PromptAgent:
     def execute_memory_action(self, action: Action) -> Tuple[str, bool]:
         """
         Executes an AgeMem memory action (LTM or STM).
+
+        For Add_memory:
+          1. Runs duplicate_check() - rejects near-duplicates (cosine>=0.85 or Jaccard>=0.70).
+          2. If unique, inserts into M_t.
+          3. Fires introspective Retrieve_memory with the same content to show the agent
+             what is already stored, reinforcing deduplication awareness.
+
         Returns (observation, done).
         """
         done = False
         if isinstance(action, Add_memory):
             res = self.memory_store.add_memory(action.content, action.metadata)
-            obs = f"Memory Added: {res}"
+            if res["status"] == "duplicate":
+                obs = (
+                    f"[M_t DUPLICATE REJECTED] {res['message']}\n"
+                    f"Tip: Update or refine the existing memory instead of re-adding identical content."
+                )
+            else:
+                # Introspective feedback: show agent what is already in M_t near this content
+                nearby = self.memory_store.retrieve_memory(action.content, top_k=3)
+                nearby_formatted = ""
+                if nearby:
+                    nearby_lines = [
+                        f"  [{m['memory_id']}] (cos={m['similarity_score']}): {m['content'][:100]}"
+                        for m in nearby
+                    ]
+                    nearby_formatted = "\n[M_t Nearby Entries after insert]:\n" + "\n".join(nearby_lines)
+                obs = f"Memory Added: {res}{nearby_formatted}"
         elif isinstance(action, Update_memory):
             res = self.memory_store.update_memory(action.memory_id, action.content)
             obs = f"Memory Updated: {res}"
@@ -125,7 +172,7 @@ class PromptAgent:
         elif isinstance(action, Retrieve_memory):
             mems = self.memory_store.retrieve_memory(action.query, action.top_k)
             if not mems:
-                obs = "Memory Retrieval: No matching entries found in M_t."
+                obs = "Memory Retrieval: No matching entries found in M_t. Consider exploring workspace files and calling Add_memory first."
             else:
                 formatted = "\n".join([f"[{m['memory_id']}] (score: {m['similarity_score']}): {m['content']}" for m in mems])
                 obs = f"Retrieved Memories from M_t:\n{formatted}"
@@ -148,6 +195,7 @@ class PromptAgent:
 
         status = False
         response = ""
+        step_logprob = None
         while not status:
             messages = self.history_messages.copy()
             messages.append({
@@ -158,20 +206,39 @@ class PromptAgent:
                         "text": "Observation: {}\n".format(str(obs))
                     }
                 ]
-            })  
-            status, response = call_llm({
+            })
+            llm_result = call_llm({
                 "model": self.model,
                 "messages": messages,
                 "max_tokens": self.max_tokens,
                 "top_p": self.top_p,
                 "temperature": self.temperature
             })
+            if len(llm_result) == 3:
+                status, response, step_logprob = llm_result
+            else:
+                status, response = llm_result
+                step_logprob = None
             response = response.strip()
             if not status:
                 if response in ["context_length_exceeded", "rate_limit_exceeded", "max_tokens", "unknown_error"]:
                     self.history_messages = [self.history_messages[0]] + self.history_messages[3:]
                 else:
                     raise Exception(f"Failed to call LLM, response: {response}")
+
+        # Save flattened (messages, response) for GRPO training on the server
+        flat_train_msgs = []
+        for m in messages:
+            role = m["role"]
+            content = m.get("content", "")
+            if isinstance(content, list):
+                text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                content = "\n".join(text_parts)
+            flat_train_msgs.append({"role": role, "content": content})
+        self.training_steps.append({
+            "messages": flat_train_msgs,
+            "response": response,
+        })
 
         try:
             action = self.parse_action(response)
@@ -183,7 +250,7 @@ class PromptAgent:
         except ValueError as e:
             logger.warning(f"Failed to parse action from response: {e}")
             action = None
-        
+
         logger.info("Observation: %s", obs)
         logger.info("Response: %s", response)
 
@@ -192,6 +259,7 @@ class PromptAgent:
         self.thoughts.append(thought)
         self.responses.append(response)
         self.actions.append(action)
+        self.logprobs.append(step_logprob)
 
         return response, action
     
@@ -253,7 +321,7 @@ class PromptAgent:
         
         return output_action
     
-    def run(self) -> Tuple[bool, str]:
+    def run(self, on_step=None) -> Tuple[bool, str]:
         assert self.env is not None, "Environment is not set."
         result = ""
         done = False
@@ -266,6 +334,8 @@ class PromptAgent:
         memory_action_types = (Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context)
 
         while not done and step_idx < self.max_steps:
+            if on_step:
+                on_step(step_idx, self.max_steps)
             _, action = self.predict(obs)
             if action is None:
                 logger.info("Failed to parse action from response, try again.")
@@ -302,12 +372,18 @@ class PromptAgent:
     def get_trajectory(self) -> Dict[str, Any]:
         trajectory = []
         for i in range(len(self.observations)):
-            trajectory.append({
+            step = {
                 "observation": self.observations[i],
                 "thought": self.thoughts[i],
                 "action": str(self.actions[i]),
-                "response": self.responses[i]
-            })
+                "response": self.responses[i],
+            }
+            if i < len(self.logprobs) and self.logprobs[i] is not None:
+                step["logprob"] = self.logprobs[i]
+            if i < len(self.training_steps):
+                step["training_messages"] = self.training_steps[i]["messages"]
+                step["training_response"] = self.training_steps[i]["response"]
+            trajectory.append(step)
         trajectory_log = {
             "Task": getattr(self, 'instruction', ''),
             "system_message": self.system_message,

@@ -1,3 +1,5 @@
+import os
+import json
 import uuid
 import time
 # pyrefly: ignore [missing-import]
@@ -72,18 +74,95 @@ class MemoryStore:
     """
     Long-Term Memory (LTM) dynamic vector store M_t.
     """
-    def __init__(self, embedder: Optional[Embedder] = None):
+    def __init__(self, embedder: Optional[Embedder] = None, duplicate_threshold: float = 0.85):
         self.embedder = embedder or Embedder()
         self.memories: Dict[str, MemoryItem] = {}
+        self.duplicate_threshold = duplicate_threshold
 
-    def add_memory(self, content: str, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _jaccard_similarity(self, text_a: str, text_b: str) -> float:
+        """
+        Token-level Jaccard similarity of alphanumeric token sets.
+        Provides a sparse-model-safe duplicate signal when cosine scores are noisy.
+        """
+        tokens_a = set(w.lower() for w in text_a.split() if w.isalnum())
+        tokens_b = set(w.lower() for w in text_b.split() if w.isalnum())
+        if not tokens_a and not tokens_b:
+            return 1.0
+        if not tokens_a or not tokens_b:
+            return 0.0
+        intersection = len(tokens_a & tokens_b)
+        union = len(tokens_a | tokens_b)
+        return intersection / union
+
+    def duplicate_check(self, content: str) -> Optional[Dict[str, Any]]:
+        """
+        Checks whether a semantically near-duplicate already exists in M_t.
+
+        Strategy:
+        - Cosine similarity (via Embedder, normalized) >= self.duplicate_threshold, OR
+        - Token-level Jaccard similarity >= 0.70
+        fires the duplicate gate.
+
+        Returns:
+            None if the content is unique and safe to insert.
+            A dict with {"duplicate_id", "existing_content", "cosine_score", "jaccard_score"}
+            if a near-duplicate is found.
+        """
+        if not self.memories:
+            return None
+
+        query_emb = self.embedder.encode([content])[0]
+        items = list(self.memories.values())
+        embeddings = np.array([item.embedding for item in items])
+        cosine_scores = np.dot(embeddings, query_emb)
+
+        for idx, item in enumerate(items):
+            cos_score = float(cosine_scores[idx])
+            jac_score = self._jaccard_similarity(content, item.content)
+            if cos_score >= self.duplicate_threshold or jac_score >= 0.70:
+                logger.info(
+                    f"Duplicate detected for new content (cos={cos_score:.3f}, jac={jac_score:.3f}) "
+                    f"-> existing [{item.memory_id}]: {item.content[:60]}..."
+                )
+                return {
+                    "duplicate_id": item.memory_id,
+                    "existing_content": item.content,
+                    "cosine_score": round(cos_score, 4),
+                    "jaccard_score": round(jac_score, 4)
+                }
+        return None
+
+    def add_memory(self, content: str, metadata: Optional[Dict[str, Any]] = None, memory_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Inserts a new high-signal string and metadata tags into M_t.
+        Performs duplicate_check() before insertion.
+        If memory_id is provided (e.g. from a saved snapshot), reuses it instead of generating a new one.
         """
-        memory_id = f"mem_{uuid.uuid4().hex[:8]}"
+        if memory_id and memory_id in self.memories:
+            return {
+                "status": "duplicate",
+                "memory_id": memory_id,
+                "message": f"Memory '{memory_id}' already exists in M_t."
+            }
+
+        dup = self.duplicate_check(content)
+        if dup is not None:
+            logger.info(f"Add_memory rejected (duplicate): cos={dup['cosine_score']}, jac={dup['jaccard_score']}")
+            return {
+                "status": "duplicate",
+                "memory_id": dup["duplicate_id"],
+                "message": (
+                    f"Near-duplicate already exists in M_t as '{dup['duplicate_id']}' "
+                    f"(cosine={dup['cosine_score']}, jaccard={dup['jaccard_score']}). "
+                    f"Existing content: {dup['existing_content'][:120]}"
+                )
+            }
+
+        if not memory_id:
+            memory_id = f"mem_{uuid.uuid4().hex[:8]}"
         metadata = metadata or {}
         embedding = self.embedder.encode([content])[0]
-        
+
         item = MemoryItem(
             memory_id=memory_id,
             content=content,
@@ -188,22 +267,81 @@ class MemoryStore:
     def clear(self):
         self.memories.clear()
 
+    def reset(self):
+        """
+        Explicit clean-slate reset of M_t for new rollout initialization.
+        Guarantees M_t <- empty-set at the start of each parallel rollout trajectory.
+        """
+        self.memories.clear()
+        logger.info("MemoryStore reset: M_t <- empty-set for new rollout.")
+
+    def load_memories_from_file(self, file_path: str) -> int:
+        """
+        Pre-loads existing procedural memory items from a saved json snapshot (e.g. agemem_store_latest.json).
+        """
+        if not os.path.exists(file_path):
+            logger.warning(f"Memory file not found: {file_path}")
+            return 0
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                items = json.load(f)
+            count = 0
+            for item in items:
+                content = item.get("content", "")
+                metadata = item.get("metadata", {})
+                saved_id = item.get("memory_id", None)
+                if content:
+                    res = self.add_memory(content, metadata, memory_id=saved_id)
+                    if res.get("status") == "success":
+                        count += 1
+            logger.info(f"Loaded {count} initial memory entries from {file_path}")
+            return count
+        except Exception as e:
+            logger.error(f"Failed to load initial memory store from {file_path}: {e}")
+            return 0
+
 
 class ContextManager:
     """
     Short-Term Memory (STM) manager operating over active prompt context C_t.
     """
 
+    def __init__(self, embedder: Optional['Embedder'] = None, summary_model: str = "gpt-4o-mini"):
+        self.embedder = embedder or Embedder()
+        self.summary_model = summary_model
+
     @staticmethod
-    def filter_context(history_messages: List[Dict[str, Any]], criteria: str) -> Tuple[List[Dict[str, Any]], int]:
+    def reset(history_messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
-        Scans active context C_t and purges messages containing semantic/textual matches to criteria.
+        Hard STM clear: collapses C_t to the system message only.
+        Called at the Stage 1 -> Stage 2 boundary to prevent direct context leak
+        and force the agent to retrieve facts from LTM in Stage 3.
+
+        Returns:
+            A new history_messages list containing only the system message.
+        """
+        if not history_messages:
+            return []
+        system_msg = history_messages[0]
+        logger.info(f"ContextManager.reset(): C_t cleared to system message only ({len(history_messages)-1} turns dropped).")
+        return [system_msg]
+
+    def _extract_message_text(self, msg: Dict[str, Any]) -> str:
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            return " ".join([c.get("text", "") for c in content if isinstance(c, dict)])
+        return str(content)
+
+    def filter_context(self, history_messages: List[Dict[str, Any]], criteria: str, threshold: float = 0.35) -> Tuple[List[Dict[str, Any]], int]:
+        """
+        Scans active context C_t and purges messages semantically similar to criteria
+        using dense embedding cosine similarity via the shared Embedder.
         Retains system prompt (index 0).
         """
         if not history_messages or len(history_messages) <= 1:
             return history_messages, 0
 
-        criteria_lower = criteria.lower().strip()
+        criteria_emb = self.embedder.encode([criteria])[0]
         system_msg = history_messages[0]
         dialogue = history_messages[1:]
 
@@ -211,29 +349,28 @@ class ContextManager:
         removed_count = 0
 
         for msg in dialogue:
-            content_text = ""
-            if isinstance(msg.get("content"), list):
-                content_text = " ".join([c.get("text", "") for c in msg["content"] if isinstance(c, dict)])
-            elif isinstance(msg.get("content"), str):
-                content_text = msg["content"]
-
-            if criteria_lower in content_text.lower():
-                removed_count += 1
-            else:
-                filtered_dialogue.append(msg)
+            content_text = self._extract_message_text(msg)
+            if content_text.strip():
+                msg_emb = self.embedder.encode([content_text])[0]
+                similarity = float(np.dot(msg_emb, criteria_emb))
+                if similarity >= threshold:
+                    logger.info(f"Filter_context removing message (sim={similarity:.3f}): {content_text[:80]}...")
+                    removed_count += 1
+                    continue
+            filtered_dialogue.append(msg)
 
         new_history = [system_msg] + filtered_dialogue
         return new_history, removed_count
 
-    @staticmethod
     def summary_context(
+        self,
         history_messages: List[Dict[str, Any]],
         span: str = "all",
         summary_text: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
-        Compresses a specified range of dialogue history into a concise summary,
-        reclaiming context window tokens.
+        Compresses a specified range of dialogue history into a concise summary
+        using an LLM call (gpt-4o-mini by default), with truncation fallback.
         `span` can be 'all' or an integer string like '5' (last 5 turns).
         """
         if not history_messages or len(history_messages) <= 1:
@@ -257,19 +394,51 @@ class ContextManager:
         if not to_summarize:
             return history_messages
 
-        # Generate a condensed text representation of summarized history
         if summary_text is None:
-            condensed_lines = []
+            conversation_lines = []
             for msg in to_summarize:
                 role = msg.get("role", "user")
-                content_str = ""
-                if isinstance(msg.get("content"), list):
-                    content_str = " ".join([c.get("text", "") for c in msg["content"] if isinstance(c, dict)])
-                else:
-                    content_str = str(msg.get("content", ""))
-                # Compress line
-                condensed_lines.append(f"[{role.upper()}]: {content_str[:120]}...")
-            summary_text = "Dialogue Summary:\n" + "\n".join(condensed_lines)
+                content_str = self._extract_message_text(msg)
+                conversation_lines.append(f"[{role.upper()}]: {content_str}")
+            conversation_text = "\n".join(conversation_lines)
+
+            summary_prompt = (
+                "You are a conversation summarization assistant.\n"
+                "Your goal is to compress the given conversation span into a concise summary that preserves "
+                "all important information, intentions, decisions, and unresolved questions.\n"
+                "The summary will later be used to replace the original conversation in the context, so "
+                "make sure nothing essential is lost.\n"
+                "Instructions:\n"
+                "1. Read the provided conversation rounds carefully.\n"
+                "2. Identify the main topics, actions, results, and open issues.\n"
+                "3. Write a clear, factual summary in natural language.\n"
+                "4. Do NOT include greetings, filler text, or redundant phrasing.\n"
+                f"Input:\n- Conversation content:\n{conversation_text}\n\n"
+                "Output:\n- A concise yet comprehensive summary of the above conversation span."
+            )
+
+            try:
+                from spider_agent.agent.models import call_llm
+                llm_result = call_llm({
+                    "model": self.summary_model,
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": summary_prompt}]}],
+                    "temperature": 0.3,
+                    "max_tokens": 1024,
+                })
+                status, response_text = llm_result[0], llm_result[1]
+                if status and response_text:
+                    summary_text = response_text.strip()
+                    logger.info(f"Summary_context: LLM summary generated ({len(summary_text)} chars)")
+            except Exception as e:
+                logger.warning(f"LLM summary failed ({e}), using truncation fallback.")
+
+            if summary_text is None:
+                condensed_lines = []
+                for msg in to_summarize:
+                    role = msg.get("role", "user")
+                    content_str = self._extract_message_text(msg)
+                    condensed_lines.append(f"[{role.upper()}]: {content_str[:120]}...")
+                summary_text = "Dialogue Summary:\n" + "\n".join(condensed_lines)
 
         summary_msg = {
             "role": "user",

@@ -21,6 +21,7 @@ from spider_agent.agent.action import (
 )
 import signal
 import sys
+import threading
 
 logger = logging.getLogger("spider_agent.env")
 
@@ -64,8 +65,9 @@ class Spider_Agent_Env(gym.Env):
         time.sleep(2)
         logger.info("Environment setup complete.")
 
-        signal.signal(signal.SIGINT, self._cleanup)
-        signal.signal(signal.SIGTERM, self._cleanup)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, self._cleanup)
+            signal.signal(signal.SIGTERM, self._cleanup)
         
     def _set_task_info(self, task_config: Dict[str, Any]):
         self.task_id: str = task_config['instance_id']

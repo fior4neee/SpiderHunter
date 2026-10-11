@@ -64,6 +64,15 @@ class Bash(Action):
 
     @classmethod
     def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        # Quote-aware parsing: handles ) inside the code string (e.g. python3 -c "open('file') ...")
+        for quote in ['"', "'"]:
+            pattern = r'Bash\(code=' + quote + r'((?:[^' + quote + r'\\]|\\.)*)' + quote + r'\)'
+            matches = re.findall(pattern, text, flags=re.DOTALL)
+            if matches:
+                code = matches[-1]
+                code = code.replace(f'\\{quote}', quote)
+                return cls(code=code.strip())
+        # Fallback: original non-greedy (unquoted or simple cases)
         matches = re.findall(r'Bash\(code=(.*?)\)', text, flags=re.DOTALL)
         if matches:
             code = matches[-1]

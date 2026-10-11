@@ -69,7 +69,7 @@ class DistractorGenerator:
     (ii) Conversational plausibility.
     (iii) Topical diversity.
     """
-    def __init__(self, model: str = "gpt-4o", llm_caller: Optional[Any] = None):
+    def __init__(self, model: str = "gpt-4o-mini", llm_caller: Optional[Any] = None):
         self.model = model
         self.llm_caller = llm_caller
 
@@ -101,11 +101,12 @@ class DistractorGenerator:
                     response_text = self.llm_caller(prompt)
                     status = True
                 else:
-                    status, response_text = call_llm({
+                    llm_result = call_llm({
                         "model": self.model,
                         "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
                         "temperature": 0.7
                     })
+                    status, response_text = llm_result[0], llm_result[1]
 
                 if status and response_text:
                     cleaned = response_text.strip()
