@@ -8,6 +8,7 @@ from collections import defaultdict
 import threading
 import glob
 from copy import deepcopy
+import requests
 
 from file_manager import FileManager
 from message_processor import MessageProcessor
@@ -29,10 +30,13 @@ class LLMAgent:
         self.processed_instances = defaultdict(int)
         
     def call_llm(self, messages, instance_id=None, round_num=None):
-        """Call LLM with retry mechanism"""
+        """Call LLM with retry mechanism. Supports vLLM via 'vllm/' model prefix."""
         max_retries = 500
         retry_count = 0
-        
+
+        if self.args.model.startswith("vllm/"):
+            return self._call_vllm(messages, instance_id, round_num)
+
         while retry_count < max_retries:
             try:
                 response = self.model_client.chat.completions.create(
@@ -43,29 +47,65 @@ class LLMAgent:
                     max_tokens=self.args.max_new_tokens,
                     n=1,
                 )
-                
+
                 content = response.choices[0].message.content
                 if content:
                     return content
                 else:
                     raise Exception("Empty response content")
-                    
+
             except Exception as e:
                 retry_count += 1
                 instance_info = f" for {instance_id}" if instance_id else ""
                 round_info = f" (round {round_num})" if round_num is not None else ""
                 print(f"LLM Error{instance_info}{round_info}: {e}. Retrying ({retry_count}/{max_retries})...")
-                
+
                 if retry_count >= max_retries:
                     return f"ERROR: Failed to get response after {max_retries} retries"
-                
+
                 # Exponential backoff with jitter for rate limits
                 sleep_time = min(2 ** retry_count, 30) + random.uniform(0, 1)
                 if "429" in str(e) or "rate_limit" in str(e).lower():
                     sleep_time = max(5, sleep_time) # Ensure we wait at least 5s for rate limits
                 time.sleep(sleep_time)
-        
+
         return "ERROR: Unexpected exit from retry loop"
+
+    def _call_vllm(self, messages, instance_id=None, round_num=None):
+        """Route to vLLM OpenAI-compatible endpoint with logprob extraction."""
+        vllm_model_name = self.args.model[len("vllm/"):]
+        vllm_base_url = os.environ.get("VLLM_API_BASE", "http://192.168.102.3:8000")
+        endpoint = f"{vllm_base_url}/v1/chat/completions"
+        stop = ["Observation:", "\n\n\n\n", "\n \n \n"]
+
+        request_body = {
+            "model": vllm_model_name,
+            "messages": messages,
+            "max_tokens": self.args.max_new_tokens,
+            "temperature": self.args.temperature,
+            "top_p": self.args.top_p,
+            "stop": stop,
+            "logprobs": True,
+            "top_logprobs": 1,
+        }
+
+        for i in range(3):
+            try:
+                response = requests.post(endpoint, json=request_body, timeout=300)
+                response.raise_for_status()
+                resp_json = response.json()
+                content = resp_json["choices"][0]["message"]["content"]
+                if content:
+                    return content
+                else:
+                    raise Exception("Empty response content")
+            except Exception as e:
+                instance_info = f" for {instance_id}" if instance_id else ""
+                round_info = f" (round {round_num})" if round_num is not None else ""
+                print(f"vLLM Error{instance_info}{round_info}: {e}. Retrying ({i+1}/3)...")
+                time.sleep(4 * (2 ** (i + 1)))
+
+        return "ERROR: Failed to get vLLM response after 3 retries"
     
     def process_single_item(self, item, rollout_idx):
         """Process a single item with specified rollout index"""
