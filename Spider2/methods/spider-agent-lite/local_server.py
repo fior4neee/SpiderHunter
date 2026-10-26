@@ -135,24 +135,45 @@ def load_model(model_path: str, lora_rank: int = 16, lora_alpha: int = 32,
     _log_vram("after_load")
 
 
+_TRUNCATION_MARK = "\n[... shortened for training ...]\n"
+
+
 def _truncate_messages(messages: List[Dict[str, str]], response_text: str,
                        max_seq_len: int) -> List[Dict[str, str]]:
-    """Keep system message (index 0), drop oldest non-system turns until it fits."""
+    """Fit a step's context into ``max_seq_len``.
+
+    Keeps the system message and the most recent turn, and drops the oldest turns
+    in between until the estimate fits. The most recent turn is never dropped —
+    the chat template needs a user message, and it is the observation the response
+    was written for. If that turn alone is too long, its text is shortened in the
+    middle (head and tail kept).
+    """
     if len(messages) <= 1:
         return messages
 
+    def est(text: str) -> int:
+        return len(text) // 3
+
     sys_msg = messages[0]
-    sys_est = len(sys_msg.get("content", "")) // 3
-    resp_est = len(response_text) // 3
     overhead = 200
-    budget = max_seq_len - sys_est - resp_est - overhead
+    budget = max_seq_len - est(sys_msg.get("content", "")) - est(response_text) - overhead
 
     turns = list(messages[1:])
-    total_turn_est = sum(len(t.get("content", "")) // 3 for t in turns)
-
-    while turns and total_turn_est > budget:
+    total = sum(est(t.get("content", "")) for t in turns)
+    while len(turns) > 1 and total > budget:
         dropped = turns.pop(0)
-        total_turn_est -= len(dropped.get("content", "")) // 3
+        total -= est(dropped.get("content", ""))
+
+    last = turns[-1]
+    last_text = last.get("content", "")
+    if est(last_text) > budget:
+        keep_chars = max(600, budget * 3) - len(_TRUNCATION_MARK)
+        head = max(300, keep_chars // 2)
+        tail = max(300, keep_chars - head)
+        if head + tail < len(last_text):
+            last = dict(last)
+            last["content"] = last_text[:head] + _TRUNCATION_MARK + last_text[-tail:]
+            turns[-1] = last
 
     return [sys_msg] + turns
 
@@ -287,6 +308,7 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         ref_token_lps = []
         vllm_logprob_gaps = []
         baseline_skipped = set()
+        baseline_errors = set()
 
         for i, step in enumerate(experience):
             msgs = step["messages"]
@@ -308,6 +330,19 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
             except torch.cuda.OutOfMemoryError:
                 logger.warning(f"OOM on baseline step {i}, will skip in training pass too")
                 baseline_skipped.add(i)
+                del old_token_lps[i:], ref_token_lps[i:]
+                old_token_lps.append(None)
+                ref_token_lps.append(None)
+                _flush_vram()
+                with _job_lock:
+                    job["baseline_progress"] = i + 1
+                continue
+            except Exception as e:
+                # e.g. a chat-template error on one malformed step: skip it, keep the job
+                logger.warning(f"Baseline step {i} failed ({type(e).__name__}: {e}); skipping this step")
+                baseline_skipped.add(i)
+                baseline_errors.add(i)
+                del old_token_lps[i:], ref_token_lps[i:]
                 old_token_lps.append(None)
                 ref_token_lps.append(None)
                 _flush_vram()
@@ -338,12 +373,17 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         max_ratio = 0.0
         steps_processed = 0
         steps_skipped_oom = 0
+        steps_skipped_error = 0
         optimizer_steps_done = 0
 
         for i, step in enumerate(experience):
             if i in baseline_skipped:
-                logger.info(f"Skipping training step {i} (OOM in baseline)")
-                steps_skipped_oom += 1
+                if i in baseline_errors:
+                    logger.info(f"Skipping training step {i} (error in baseline)")
+                    steps_skipped_error += 1
+                else:
+                    logger.info(f"Skipping training step {i} (OOM in baseline)")
+                    steps_skipped_oom += 1
                 continue
 
             try:
@@ -395,6 +435,14 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 optimizer.zero_grad(set_to_none=True)
                 _flush_vram()
                 steps_skipped_oom += 1
+                continue
+            except Exception as e:
+                # Gradients may be partly written for this step; drop the current
+                # accumulation group rather than apply a corrupted update.
+                logger.warning(f"Training step {i} failed ({type(e).__name__}: {e}); skipping this step")
+                optimizer.zero_grad(set_to_none=True)
+                _flush_vram()
+                steps_skipped_error += 1
                 continue
 
             if (steps_processed) % grad_accum == 0 and steps_processed > 0:
@@ -449,6 +497,7 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         "max_ratio": max_ratio,
         "steps_processed": steps_processed,
         "steps_skipped_oom": steps_skipped_oom,
+        "steps_skipped_error": steps_skipped_error,
         "optimizer_steps": optimizer_steps_done,
         "vllm_logprob_gap_mean": mean_gap,
         "vllm_logprob_gap_max": max_gap,
@@ -458,6 +507,16 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         "peak_gpu_memory_gb": round(peak_mem_gb, 2),
     }
     logger.info(f"Training complete: {result}")
+
+    if steps_processed == 0:
+        # Nothing was learned: report a failure so the client does not hand off an
+        # unchanged adapter as if it were a new one.
+        with _job_lock:
+            job["status"] = "failed"
+            job["error"] = (f"no steps could be trained "
+                            f"(skipped_oom={steps_skipped_oom}, skipped_error={steps_skipped_error})")
+            job["result"] = result
+        return
 
     with _job_lock:
         job["status"] = "completed"

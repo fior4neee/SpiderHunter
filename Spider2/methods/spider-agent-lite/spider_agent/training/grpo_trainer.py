@@ -133,7 +133,8 @@ class GRPOTrainingClient:
                     f"max_rho={result.get('max_ratio', 'N/A'):.4f}, "
                     f"vllm_gap={result.get('vllm_logprob_gap_mean', 'N/A'):.4f}, "
                     f"steps={result.get('steps_processed', 0)}, "
-                    f"skipped_oom={result.get('steps_skipped_oom', 0)}"
+                    f"skipped_oom={result.get('steps_skipped_oom', 0)}, "
+                    f"skipped_error={result.get('steps_skipped_error', 0)}"
                 )
                 return result
             elif job_status == "failed":

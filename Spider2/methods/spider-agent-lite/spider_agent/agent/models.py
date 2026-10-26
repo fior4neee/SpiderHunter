@@ -37,6 +37,36 @@ def _flatten_messages_for_vllm(messages):
     return flat
 
 
+def _vllm_retry_with_smaller_budget(endpoint, request_body):
+    """Re-send a vLLM request that overflowed the context window, halving
+    max_tokens (down to 1024) until it fits. Returns the usual
+    (ok, message, seq_logprob) triple; (False, "context_length_exceeded", None)
+    if the prompt alone is too long."""
+    while True:
+        try:
+            response = requests.post(endpoint, json=request_body, timeout=300)
+            if response.status_code == 400 and "maximum context length" in response.text:
+                current = request_body["max_tokens"]
+                if current <= 1024:
+                    logger.warning("Context length exceeded even with max_tokens=%d", current)
+                    return False, "context_length_exceeded", None
+                request_body["max_tokens"] = max(1024, current // 2)
+                logger.warning("Still over context; retrying with max_tokens=%d", request_body["max_tokens"])
+                continue
+            response.raise_for_status()
+            choice = response.json()["choices"][0]
+            output_message = re.sub(r"<think>.*?</think>\s*", "", choice["message"]["content"], flags=re.DOTALL)
+            seq_logprob = None
+            if choice.get("logprobs") and choice["logprobs"].get("content"):
+                token_logprobs = [t["logprob"] for t in choice["logprobs"]["content"] if t.get("logprob") is not None]
+                if token_logprobs:
+                    seq_logprob = sum(token_logprobs)
+            return True, output_message, seq_logprob
+        except Exception as e:
+            logger.error("vLLM retry failed: %s", e)
+            return False, "unknown_error", None
+
+
 def call_llm(payload):
     model = payload["model"]
     stop = ["Observation:","\n\n\n\n","\n \n \n"]
@@ -170,11 +200,24 @@ def call_llm(payload):
                         logger.error("vLLM error body: %s", error_body[:500])
                         error_info = e.response.json()
                         code_value = error_info.get("error", {}).get("code", "unknown_error")
-                        if code_value == "context_length_exceeded":
-                            logger.warning("Context length exceeded — returning immediately (no retry)")
-                            return False, code_value, None
                     except Exception:
-                        pass
+                        error_body, code_value = "", "unknown_error"
+                    # Prompt + requested output exceeds the context window. The local
+                    # estimate (chars/3) undercounts dense text such as DDL or JSON, so
+                    # shrink the output budget and retry at once instead of backing off.
+                    # Only when even a small output budget does not fit do we report
+                    # context_length_exceeded so the agent drops old turns.
+                    if code_value == "context_length_exceeded" or "maximum context length" in error_body:
+                        current = request_body["max_tokens"]
+                        if current > 1024:
+                            request_body["max_tokens"] = max(1024, current // 2)
+                            logger.warning(
+                                "Prompt + max_tokens %d exceeds context; retrying with max_tokens=%d",
+                                current, request_body["max_tokens"],
+                            )
+                            return _vllm_retry_with_smaller_budget(endpoint, request_body)
+                        logger.warning("Context length exceeded even with max_tokens=%d", current)
+                        return False, "context_length_exceeded", None
                 if i < 2:
                     logger.error("Retrying (%d/3)...", i + 1)
                     time.sleep(4 * (2 ** (i + 1)))

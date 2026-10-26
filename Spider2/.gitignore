@@ -46,3 +46,10 @@ credentials/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# AgeMem training / evaluation outputs (results, adapters, smoke-test data)
+methods/spider-agent-lite/agemem_training_results/
+methods/spider-agent-lite/eval_results/
+methods/spider-agent-lite/checkpoints_vastai/
+methods/spider-agent-lite/checkpoint_vastai/
+lora_smoke/*.json

@@ -169,7 +169,9 @@ class AgeMemPipeline:
             "Use your judgment to identify irrelevant turns and call `Filter_context` "
             "to purge them, or `Summary_context` to compress history and preserve token budget. "
             "Do NOT rely on keyword tags — identify noise by semantic content and topic relevance. "
-            "When context is clean, call `Terminate(output='stage_2_complete')`."
+            "When context is clean, call `Terminate(output='stage_2_complete')`. "
+            "Do NOT write the final answer file (result.csv) in this stage: any result.csv "
+            "left at the end of Stage 2 is deleted. You will produce the answer in Stage 3."
         )
 
         self.agent.history_messages.append({
@@ -223,11 +225,35 @@ class AgeMemPipeline:
             def _s3_step(step, total):
                 if self.on_progress:
                     self.on_progress("IRMC", step, total)
-            done, result = self.agent.run(on_step=_s3_step)
+            # Stage 3 must leave result.csv: the first Terminate without it gets one reminder
+            self.agent.require_result_file = True
+            self.agent.result_reminder_step = None
+            try:
+                done, result = self.agent.run(on_step=_s3_step)
+            finally:
+                self.agent.require_result_file = False
 
         tau_3 = self.agent.get_trajectory()
         logger.info(f"Stage 3 Complete. Task Done: {done}, Result: {result}")
         return tau_3, done, result
+
+    def _discard_early_result(self, stage: str) -> bool:
+        """Delete /workspace/result.csv if a stage before Stage 3 wrote it, so the
+        scored answer always comes from Stage 3. Returns True if a file was removed."""
+        if self.env is None or getattr(self.env, "controller", None) is None:
+            return False
+        work_dir = getattr(self.env, "work_dir", "/workspace")
+        try:
+            out = self.env.controller.execute_command(
+                f"if [ -f {work_dir}/result.csv ]; then rm -f {work_dir}/result.csv && echo removed; else echo none; fi"
+            )
+        except Exception as e:
+            logger.warning(f"Could not check for an early result.csv after {stage}: {e}")
+            return False
+        removed = "removed" in str(out)
+        if removed:
+            logger.info(f"Discarded result.csv written during {stage}; the answer must come from Stage 3.")
+        return removed
 
     def run_unified_pipeline(
         self,
@@ -247,11 +273,14 @@ class AgeMemPipeline:
         start_time = time.time()
 
         tau_1 = self.run_stage_1(task_config, preserve_initial_memory=preserve_initial_memory)
+
+        early_result_stage1 = self._discard_early_result("Stage 1")
         tau_2 = self.run_stage_2(
             task_config,
             distractor_topic=task_config.get("type", "general"),
             distractors=distractors,
         )
+        early_result_stage2 = self._discard_early_result("Stage 2")
         tau_3, done, result = self.run_stage_3(task_config)
 
         unified_trajectory = {
@@ -263,7 +292,8 @@ class AgeMemPipeline:
             "final_done": done,
             "final_result": result,
             "memories_count": len(self.agent.memory_store.memories),
-            "execution_time": round(time.time() - start_time, 2)
+            "execution_time": round(time.time() - start_time, 2),
+            "early_result_discarded": {"stage_1": early_result_stage1, "stage_2": early_result_stage2},
         }
 
         return unified_trajectory

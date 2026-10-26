@@ -2,7 +2,9 @@ import math
 import logging
 import copy
 import numpy as np
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Callable
+
+from spider_agent.training import memory_reward as mr
 
 logger = logging.getLogger("spider_agent.grpo")
 
@@ -13,17 +15,30 @@ class CompositeRewardCalculator:
     R(tau) = 1/3 * (R_task + R_context + R_memory) + P_penalty
     
     Where:
-    P_penalty = P_rounds * indicator(N_rounds > N_max) + P_overflow * indicator(T_used > T_max)
+    P_penalty = P_rounds * indicator(N_stage3 > N_max) + P_overflow * indicator(T_memory > T_max_memory)
+
+    N_stage3 counts Stage 3 (task execution) steps only; Stages 1 and 2 are not
+    penalised for length. N_max defaults to 15.
+    T_memory is the size (in estimated tokens) of the text this rollout stored to
+    long-term memory; reading large files or long transcripts is not penalised.
     """
     def __init__(
         self,
-        w_task: float = 1.0 / 3.0,
-        w_context: float = 1.0 / 3.0,
-        w_memory: float = 1.0 / 3.0,
-        P_rounds: float = -1.0,
-        P_overflow: float = -0.5,
-        N_max: int = 30,
-        T_max: int = 16000
+        # Weights and penalties are chosen so a correct rollout always outranks an
+        # incorrect one: the correctness gap (2 * w_task = 1.2) exceeds everything
+        # else that can differ (w_context + w_memory + |P_rounds| + |P_overflow| = 0.9).
+        w_task: float = 0.6,
+        w_context: float = 0.2,
+        w_memory: float = 0.2,
+        P_rounds: float = -0.3,
+        P_overflow: float = -0.2,
+        N_max: int = 15,
+        T_max: int = 16000,
+        T_max_memory: int = 2000,
+        w_storage: float = 0.5,
+        w_maintenance: float = 0.25,
+        w_relevance: float = 0.25,
+        judge_fn: Optional[Callable[[str], Optional[str]]] = None,
     ):
         self.w_task = w_task
         self.w_context = w_context
@@ -32,6 +47,12 @@ class CompositeRewardCalculator:
         self.P_overflow = P_overflow
         self.N_max = N_max
         self.T_max = T_max
+        self.T_max_memory = T_max_memory
+        self.w_storage = w_storage
+        self.w_maintenance = w_maintenance
+        self.w_relevance = w_relevance
+        self.judge_fn = judge_fn
+        self.last_memory_breakdown: Dict[str, Any] = {}
 
     def compute_task_reward(self, final_done: bool, eval_result: Dict[str, Any]) -> float:
         """
@@ -41,7 +62,7 @@ class CompositeRewardCalculator:
             return 1.0
         elif final_done and eval_result.get("partial_acc"):
             return float(eval_result["partial_acc"])
-        return 0.0
+        return -1.0
 
     def compute_context_reward(self, trajectory: Dict[str, Any]) -> float:
         """
@@ -120,131 +141,72 @@ class CompositeRewardCalculator:
 
     def compute_memory_reward(self, trajectory: Dict[str, Any]) -> float:
         """
-        R_memory = 1/3 * (R_storage + R_maintenance + R_relevance)
+        R_memory = w_storage * R_storage + w_maintenance * R_maintenance + w_relevance * R_relevance
+        (defaults 0.5 / 0.25 / 0.25). All parts score only what this rollout did:
 
-        Where:
-        - R_storage: Hybrid classifier distinguishing high-value procedural memories
-                     from raw DDL dumps. Penalizes distractor contamination and deduplication violations.
-        - R_maintenance: 1.0 if UPDATE or DELETE memory action performed, else 0.0
-        - R_relevance: S_LLM(R, q) semantic match between stored memories and target query
+        - R_storage: LLM judge (Memory Quality prompt, gpt-4o-mini) comparing the
+          memories this rollout ADDED against facts derived from the gold SQL.
+        - R_relevance: deterministic gold-schema overlap — share of the gold SQL's
+          tables / columns / functions mentioned in the added memories.
+        - R_maintenance: 1.0 only if an Update_memory / Delete_memory call was
+          effective (materially changed content, or removed a near-duplicate).
+
+        Tasks without a gold SQL cannot be judged: storage and relevance are then a
+        neutral constant for every rollout, so they do not move the group advantage.
+        Sub-scores are kept in ``self.last_memory_breakdown``.
         """
-        # Procedural/methodological keywords — high cross-task transfer value
-        PROCEDURAL_KEYWORDS = {
-            "unnest", "window", "partition", "lag", "lead", "datediff", "timestamp_diff",
-            "st_dwithin", "st_distance", "st_geogpoint", "retention", "cohort", "sessionize",
-            "interval", "extract", "date_trunc", "array_agg", "struct", "regexp_extract",
-            "pivot", "cross join lateral", "safe_divide", "format_date", "parse_date",
-            "rollup", "grouping sets", "qualify", "json_extract", "approx_count_distinct",
-            "farm_fingerprint", "information_schema", "datetime_diff", "timestamp_trunc",
-            "join", "key", "create", "select", "where", "schema"
-        }
-        # Distractor topic signals
-        DISTRACTOR_TOPICS = [
-            "weather", "recipe", "chicago", "log review", "out of memory in jvm",
-            "timeout parameter for postgresql", "web server timeout", "graph database"
-        ]
-        # Character threshold: content longer than this without procedural verbs is flagged as schema dump
-        DDL_DUMP_CHAR_THRESHOLD = 400
-
-        memories = trajectory.get("tau_1", {}).get("memory_store", [])
-        if not memories:
-            memories = (
-                trajectory.get("tau_2", {}).get("memory_store", []) or
-                trajectory.get("tau_3", {}).get("memory_store", [])
-            )
-
-        # Collect all action strings for deduplication and maintenance checks
-        all_actions = []
-        for stage in ["tau_1", "tau_2", "tau_3"]:
-            for step in trajectory.get(stage, {}).get("trajectory", []):
-                all_actions.append(str(step.get("action", "")) + " " + str(step.get("response", "")))
-        all_actions_str = " ".join(all_actions)
-
-        # 1. R_storage (Hybrid Storage Quality)
-        if not memories:
-            r_storage = 0.0
-        else:
-            contents = [m.get("content", "") for m in memories]
-            unique_contents = list(dict.fromkeys(contents))  # preserve order, deduplicate exact
-
-            # Per-memory scoring
-            mem_scores = []
-            for c in unique_contents:
-                c_lower = c.lower()
-                has_procedural = any(kw in c_lower for kw in PROCEDURAL_KEYWORDS)
-                is_long_dump = len(c) > DDL_DUMP_CHAR_THRESHOLD and not has_procedural
-
-                if is_long_dump:
-                    # Raw DDL dump without procedural explanation — penalize
-                    score = 0.1
-                elif has_procedural and len(c) <= DDL_DUMP_CHAR_THRESHOLD:
-                    # Concise procedural rule — maximum reward
-                    score = 1.0
-                elif has_procedural and len(c) > DDL_DUMP_CHAR_THRESHOLD:
-                    # Long but has procedural content — partial reward
-                    # (e.g., STRUCT declaration with UNNEST explanation — still valuable)
-                    score = 0.7
-                else:
-                    # Generic content without procedural keywords, short — neutral
-                    score = 0.4
-
-                mem_scores.append(score)
-
-            base_signal = sum(mem_scores) / max(1, len(mem_scores))
-
-            # Redundancy penalty: ratio of duplicates to total
-            redundancy_ratio = 1.0 - (len(unique_contents) / max(1, len(contents)))
-            r_storage = base_signal * (1.0 - redundancy_ratio)
-
-            # Distractor contamination penalty
-            has_distractor_in_memory = any(
-                any(d_topic in m.get("content", "").lower() for d_topic in DISTRACTOR_TOPICS)
-                for m in memories
-            )
-            if has_distractor_in_memory:
-                r_storage = max(0.0, r_storage - 0.5)
-
-            # Deduplication violation penalty:
-            # Count how many Add_memory calls appear in trajectory actions
-            add_memory_calls = sum(1 for act in all_actions if "Add_memory" in act)
-            # If there were substantially more Add_memory calls than unique memories, agent was spamming
-            dedup_ratio = len(unique_contents) / max(1, add_memory_calls)
-            if add_memory_calls > 0 and dedup_ratio < 0.6:
-                # More than 40% of Add_memory calls were rejected/duplicate — small penalty
-                r_storage = max(0.0, r_storage - 0.2)
-
-        # 2. R_maintenance (Active Memory Maintenance)
-        r_maintenance = 1.0 if ("Update_memory" in all_actions_str or "Delete_memory" in all_actions_str) else 0.0
-
-        # 3. R_relevance (Semantic Relevance S_LLM(R, q))
         question = trajectory.get("question", "") or trajectory.get("tau_1", {}).get("Task", "")
-        q_words = set(w.lower() for w in question.replace("?", "").replace(",", "").split() if len(w) > 3)
+        gold_sql = trajectory.get("gold_sql") or ""
+        added = mr.new_memories(trajectory)
 
-        if not memories or not q_words:
-            r_relevance = 0.5 if memories else 0.0
+        r_maintenance, maint_stats = mr.effective_maintenance(trajectory)
+
+        judged = False
+        overlap_info: Dict[str, Any] = {}
+        if not gold_sql.strip():
+            r_storage = mr.NEUTRAL_SCORE
+            r_relevance = mr.NEUTRAL_SCORE
+        elif not added:
+            r_storage = 0.0
+            r_relevance = 0.0
         else:
-            rel_scores = []
-            for m in memories:
-                m_content = m.get("content", "").lower()
-                matches = sum(1 for w in q_words if w in m_content)
-                rel_scores.append(matches / len(q_words))
-            r_relevance = min(1.0, max(0.0, sum(rel_scores) / len(rel_scores)))
+            score, judged = mr.judge_memory_quality(question, gold_sql, added, self.judge_fn)
+            r_storage = score if judged else mr.NEUTRAL_SCORE
+            r_relevance, overlap_info = mr.gold_schema_overlap(added, gold_sql)
 
-        r_memory = (r_storage + r_maintenance + r_relevance) / 3.0
-        return min(1.0, max(0.0, r_memory))
+        r_memory = (self.w_storage * r_storage
+                    + self.w_maintenance * r_maintenance
+                    + self.w_relevance * r_relevance)
+        r_memory = min(1.0, max(0.0, r_memory))
+
+        self.last_memory_breakdown = {
+            "r_storage": r_storage,
+            "r_maintenance": r_maintenance,
+            "r_relevance": r_relevance,
+            "new_memories": len(added),
+            "has_gold_sql": bool(gold_sql.strip()),
+            "storage_judged": judged,
+            "gold_terms": overlap_info.get("gold_terms"),
+            "gold_terms_matched": len(overlap_info.get("matched", [])) if overlap_info else None,
+            **maint_stats,
+        }
+        return r_memory
 
 
-    def compute_penalty_value(self, N_rounds: int, T_used: int) -> float:
+    def compute_penalty_value(self, N_stage3: int, T_memory: int) -> float:
         """
         Computes the penalty equation:
-        P_penalty = P_rounds * indicator(N_rounds > N_max) + P_overflow * indicator(T_used > T_max)
-        
+        P_penalty = P_rounds * indicator(N_stage3 > N_max) + P_overflow * indicator(T_memory > T_max_memory)
+
+        N_stage3 is the number of Stage 3 steps only. T_memory is the estimated
+        token count of the memories this rollout added to long-term memory.
+
         Returns:
             float: Penalty value (0.0 if no violations, negative number if violations occur).
         """
-        ind_rounds = int(N_rounds > self.N_max)
-        ind_overflow = int(T_used > self.T_max)
-        
+        ind_rounds = int(N_stage3 > self.N_max)
+        ind_overflow = int(T_memory > self.T_max_memory)
+
         penalty = (self.P_rounds * ind_rounds) + (self.P_overflow * ind_overflow)
         return float(penalty)
 
@@ -265,11 +227,16 @@ class CompositeRewardCalculator:
         r_context = self.compute_context_reward(trajectory)
         r_memory = self.compute_memory_reward(trajectory)
 
-        # Extract N_rounds and T_used
+        # Extract step counts and T_used. Only Stage 3 length is penalised.
+        N_stage3 = len(trajectory.get("tau_3", {}).get("trajectory", []))
+        # Steps after the missing-result.csv reminder do not count towards the penalty
+        reminder_step = trajectory.get("tau_3", {}).get("result_reminder_step")
+        if reminder_step is not None:
+            N_stage3 = min(N_stage3, int(reminder_step))
         N_rounds = (
             len(trajectory.get("tau_1", {}).get("trajectory", [])) +
             len(trajectory.get("tau_2", {}).get("trajectory", [])) +
-            len(trajectory.get("tau_3", {}).get("trajectory", []))
+            N_stage3
         )
         
         total_chars = sum(
@@ -279,7 +246,10 @@ class CompositeRewardCalculator:
         )
         T_used = total_chars // 4
 
-        p_penalty = self.compute_penalty_value(N_rounds, T_used)
+        # Overflow penalty looks only at what this rollout wrote to long-term memory
+        T_memory = sum(len(str(m.get("content", ""))) for m in mr.new_memories(trajectory)) // 4
+
+        p_penalty = self.compute_penalty_value(N_stage3, T_memory)
         r_composite = self.compute_total_reward(r_task, r_context, r_memory, p_penalty)
 
         breakdown = {
@@ -289,7 +259,11 @@ class CompositeRewardCalculator:
             "p_penalty": p_penalty,
             "r_composite": r_composite,
             "N_rounds": N_rounds,
-            "T_used": T_used
+            "N_stage3": N_stage3,
+            "result_reminder_fired": reminder_step is not None,
+            "memory": dict(self.last_memory_breakdown),
+            "T_used": T_used,
+            "T_memory": T_memory,
         }
         return r_composite, breakdown
 
@@ -351,6 +325,7 @@ class StepwiseGRPO:
             r_composite, bd = self.reward_calculator.calculate_reward(group_trajectories[i], eval_results[i])
             rewards.append(r_composite)
             breakdowns.append(bd)
+        self.last_breakdowns = breakdowns
 
         mu_G = float(np.mean(rewards))
         sigma_G = float(np.std(rewards, ddof=1)) if K > 1 else 0.0

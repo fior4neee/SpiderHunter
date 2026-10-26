@@ -21,6 +21,14 @@ from spider_agent.agent.models import call_llm
 
 logger = logging.getLogger("spider_agent")
 
+# Retry limits for one agent step, so a request that can never succeed cannot loop forever
+MAX_LLM_ATTEMPTS_PER_STEP = 30
+MIN_OBS_CHARS = 2000
+
+# Stage 3 answer-file check: one reminder if the agent terminates without result.csv
+RESULT_REMINDER = "result.csv was not found in workspace folder, write your answer before terminating"
+RESULT_REMINDER_EXTRA_STEPS = 2
+
 MEMORY_ACTION_CLASSES = [
     Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context
 ]
@@ -196,6 +204,7 @@ class PromptAgent:
         status = False
         response = ""
         step_logprob = None
+        failed_attempts = 0
         while not status:
             messages = self.history_messages.copy()
             messages.append({
@@ -221,7 +230,27 @@ class PromptAgent:
                 step_logprob = None
             response = response.strip()
             if not status:
-                if response in ["context_length_exceeded", "rate_limit_exceeded", "max_tokens", "unknown_error"]:
+                failed_attempts += 1
+                if failed_attempts > MAX_LLM_ATTEMPTS_PER_STEP:
+                    raise Exception(
+                        f"LLM call failed {failed_attempts} times in one step (last: {response}); giving up on this rollout"
+                    )
+                if response == "context_length_exceeded" and len(self.history_messages) <= 1:
+                    # Only the system message is left, so the current observation itself is
+                    # too long to fit. Shorten it (keep its start and end) instead of retrying
+                    # the same request forever.
+                    obs_text = str(obs)
+                    if len(obs_text) <= MIN_OBS_CHARS:
+                        raise Exception("Prompt does not fit in the context window even with history "
+                                        "removed and the observation shortened; giving up on this rollout")
+                    keep = max(MIN_OBS_CHARS, len(obs_text) // 2)
+                    obs = (obs_text[:keep // 2]
+                           + "\n[Observation too long for the context window and shortened; "
+                             "use head, grep or a narrower query to see specific parts.]\n"
+                           + obs_text[-(keep // 2):])
+                    logger.warning(f"Observation too long for the context window; shortened from "
+                                   f"{len(obs_text)} to {len(obs)} characters")
+                elif response in ["context_length_exceeded", "rate_limit_exceeded", "max_tokens", "unknown_error"]:
                     self.history_messages = [self.history_messages[0]] + self.history_messages[3:]
                 else:
                     raise Exception(f"Failed to call LLM, response: {response}")
@@ -333,9 +362,10 @@ class PromptAgent:
 
         memory_action_types = (Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context)
 
-        while not done and step_idx < self.max_steps:
+        step_limit = self.max_steps
+        while not done and step_idx < step_limit:
             if on_step:
-                on_step(step_idx, self.max_steps)
+                on_step(step_idx, step_limit)
             _, action = self.predict(obs)
             if action is None:
                 logger.info("Failed to parse action from response, try again.")
@@ -346,6 +376,23 @@ class PromptAgent:
                 obs = "Failed to parse action from your response, make sure you provide a valid action."
             else:
                 logger.info("Step %d: %s", step_idx + 1, action)
+                if (isinstance(action, Terminate)
+                        and getattr(self, "require_result_file", False)
+                        and getattr(self, "result_reminder_step", None) is None
+                        and not self._result_file_exists()):
+                    # First Terminate without an answer file: remind once instead of ending.
+                    # Steps from here on are not counted towards the Stage 3 step penalty,
+                    # and at least RESULT_REMINDER_EXTRA_STEPS more steps are allowed even if
+                    # the stage budget is used up.
+                    self.result_reminder_step = len(self.observations)
+                    step_limit = max(step_limit, step_idx + 1 + RESULT_REMINDER_EXTRA_STEPS)
+                    obs = RESULT_REMINDER
+                    last_action = None
+                    repeat_action = False
+                    logger.info("Terminate without result.csv: reminding the agent once "
+                                "(%d extra step(s) allowed)", step_limit - step_idx - 1)
+                    step_idx += 1
+                    continue
                 if last_action is not None and last_action == action:
                     if repeat_action:
                         return False, "ERROR: Repeated action"
@@ -369,6 +416,17 @@ class PromptAgent:
 
         return done, result
 
+    def _result_file_exists(self) -> bool:
+        """Whether result.csv exists at the top of the workspace, where it is scored."""
+        mnt_dir = getattr(self.env, "mnt_dir", None)
+        if mnt_dir:
+            return os.path.exists(os.path.join(mnt_dir, "result.csv"))
+        controller = getattr(self.env, "controller", None)
+        if controller is not None and hasattr(controller, "_file_exists"):
+            work_dir = getattr(self.env, "work_dir", "/workspace")
+            return controller._file_exists(f"{work_dir}/result.csv")
+        return True   # cannot check: never block termination
+
     def get_trajectory(self) -> Dict[str, Any]:
         trajectory = []
         for i in range(len(self.observations)):
@@ -388,7 +446,9 @@ class PromptAgent:
             "Task": getattr(self, 'instruction', ''),
             "system_message": self.system_message,
             "trajectory": trajectory,
-            "memory_store": self.memory_store.get_all_memories()
+            "memory_store": self.memory_store.get_all_memories(),
+            # Stage 3 step at which the missing-result.csv reminder fired (None if it didn't)
+            "result_reminder_step": getattr(self, "result_reminder_step", None),
         }
         return trajectory_log
 

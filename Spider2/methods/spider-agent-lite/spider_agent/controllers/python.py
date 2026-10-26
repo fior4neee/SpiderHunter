@@ -1,3 +1,4 @@
+import re
 import json
 import logging
 import random
@@ -85,12 +86,19 @@ class PythonController:
             return "Creating a new python environment is not allowed in the container. You can use 'pip install' to install the required packages."
         is_cd_flag = command.strip().startswith("cd ")
         if is_cd_flag:
-            changed = command[command.index("cd ") + 3:].strip()
-            if "&&" in changed:
-                changed = changed[:changed.index("&&")].strip()
-            self.work_dir = self.update_working_directory(self.work_dir, changed)
+            # "cd DIR" on its own just moves the working directory. "cd DIR && cmd" (or
+            # "; cmd") has already run in full above, so its output must be returned —
+            # previously it was replaced by the directory message and silently lost.
+            after_cd = command.strip()[3:].strip()
+            match = re.match(r"^([^;&|\n]*)(.*)$", after_cd, flags=re.DOTALL)
+            target = match.group(1).strip()
+            rest = match.group(2).strip()
+            if target:
+                self.work_dir = self.update_working_directory(self.work_dir, target)
+            if rest:
+                return output.decode("utf-8", errors="ignore").strip()
             return f"The command to change directory to {self.work_dir} is executed successfully."
-        
+
         return output.decode("utf-8", errors="ignore").strip()
 
     def _file_exists(self, file_path: str) -> bool:

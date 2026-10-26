@@ -835,5 +835,846 @@ class TestHardTruncationDirection(unittest.TestCase):
             self.assertIn(t, full_ids)
 
 
+class TestTrainingStepCap(unittest.TestCase):
+    """Per-task cap on training steps, favouring memory-tool and final-answer steps."""
+
+    @staticmethod
+    def _make(rollouts=4, s1=6, s2=4, s3=10):
+        cands = []
+        for r in range(rollouts):
+            for t in range(s1):
+                act = "Add_memory(content='x')" if t % 2 else "LOCAL_DB_SQL(q)"
+                cands.append({"rollout": r, "stage": "tau_1", "step_idx": t, "action": act})
+            for t in range(s2):
+                cands.append({"rollout": r, "stage": "tau_2", "step_idx": t,
+                              "action": "Filter_context(ids=[1])"})
+            for t in range(s3):
+                act = "Terminate(output='result.csv')" if t == s3 - 1 else "LOCAL_DB_SQL(q)"
+                cands.append({"rollout": r, "stage": "tau_3", "step_idx": t, "action": act})
+        return cands
+
+    def test_no_cap_returns_everything(self):
+        from run_agemem_training import select_training_steps
+        cands = self._make()
+        self.assertEqual(len(select_training_steps(cands, 0)), len(cands))
+        self.assertEqual(len(select_training_steps(cands, 10_000)), len(cands))
+
+    def test_cap_size_and_order(self):
+        from run_agemem_training import select_training_steps
+        cands = self._make()
+        for i, c in enumerate(cands):
+            c["pos"] = i
+        out = select_training_steps(cands, 20, seed="t")
+        self.assertEqual(len(out), 20)
+        self.assertEqual([c["pos"] for c in out], sorted(c["pos"] for c in out))
+
+    def test_favours_final_and_memory_over_sql(self):
+        from run_agemem_training import select_training_steps
+        out = select_training_steps(self._make(), 20, seed="t")
+        classes = [c["select_class"] for c in out]
+        self.assertEqual(classes.count("final"), 6)      # 30% of 20
+        self.assertEqual(classes.count("memory"), 14)    # plenty of memory steps available
+        self.assertEqual(classes.count("other"), 0)
+
+    def test_final_steps_include_each_rollouts_terminate(self):
+        from run_agemem_training import select_training_steps
+        out = select_training_steps(self._make(), 20, seed="t")
+        terminated = {c["rollout"] for c in out if c["action"].startswith("Terminate")}
+        self.assertEqual(terminated, {0, 1, 2, 3})
+
+    def test_every_rollout_represented(self):
+        from run_agemem_training import select_training_steps
+        out = select_training_steps(self._make(), 20, seed="t")
+        per_rollout = [sum(1 for c in out if c["rollout"] == r) for r in range(4)]
+        self.assertTrue(all(n >= 4 for n in per_rollout), per_rollout)
+
+    def test_unused_quota_flows_to_other_steps(self):
+        from run_agemem_training import select_training_steps
+        cands = [{"rollout": r, "stage": "tau_1", "step_idx": t, "action": "LOCAL_DB_SQL(q)"}
+                 for r in range(2) for t in range(30)]
+        out = select_training_steps(cands, 20, seed="t")
+        self.assertEqual(len(out), 20)
+        self.assertTrue(all(c["select_class"] == "other" for c in out))
+
+    def test_deterministic_for_same_seed(self):
+        from run_agemem_training import select_training_steps
+        a = [(c["rollout"], c["stage"], c["step_idx"]) for c in select_training_steps(self._make(), 20, seed="x")]
+        b = [(c["rollout"], c["stage"], c["step_idx"]) for c in select_training_steps(self._make(), 20, seed="x")]
+        self.assertEqual(a, b)
+
+
+class TestCheckpointPull(unittest.TestCase):
+    """Background pull copies one adapter and only prunes validated step names."""
+
+    def _mgr(self):
+        from run_agemem_training import ServerManager
+        return ServerManager(ssh_host="1.2.3.4", ssh_port=2222)
+
+    def test_pull_copies_single_adapter_dir(self):
+        mgr = self._mgr()
+        with tempfile.TemporaryDirectory() as d, \
+                patch("run_agemem_training.subprocess.run") as run:
+            run.return_value = MagicMock(returncode=0, stderr="", stdout="")
+            self.assertTrue(mgr._pull_one("step_3_local096", d, None))
+            cmd = run.call_args_list[0][0][0]
+            self.assertEqual(cmd[0], "scp")
+            self.assertIn("root@1.2.3.4:/workspace/checkpoints/step_3_local096", cmd)
+            self.assertNotIn("root@1.2.3.4:/workspace/checkpoints/", cmd)
+            self.assertEqual(len(run.call_args_list), 1)   # nothing pruned
+
+    def test_prune_only_after_successful_pull(self):
+        mgr = self._mgr()
+        with tempfile.TemporaryDirectory() as d, \
+                patch("run_agemem_training.subprocess.run") as run:
+            run.return_value = MagicMock(returncode=1, stderr="boom", stdout="")
+            self.assertFalse(mgr._pull_one("step_3_local096", d, "step_2_local194"))
+            self.assertEqual(len(run.call_args_list), 1)   # scp only, no rm
+
+    def test_prune_targets_superseded_step_and_patched_copy(self):
+        mgr = self._mgr()
+        with tempfile.TemporaryDirectory() as d, \
+                patch("run_agemem_training.subprocess.run") as run:
+            run.return_value = MagicMock(returncode=0, stderr="", stdout="")
+            mgr._pull_one("step_3_local096", d, "step_2_local194")
+            rm_cmd = run.call_args_list[1][0][0][-1]
+            self.assertEqual(
+                rm_cmd,
+                "rm -rf /workspace/checkpoints/step_2_local194 /workspace/checkpoints/step_2_local194_vllm",
+            )
+
+    def test_prune_refuses_unexpected_names(self):
+        mgr = self._mgr()
+        for bad in ["latest", "../x", "step_2_a; rm -rf /", "", "step_3_local096"]:
+            with tempfile.TemporaryDirectory() as d, \
+                    patch("run_agemem_training.subprocess.run") as run:
+                run.return_value = MagicMock(returncode=0, stderr="", stdout="")
+                mgr._pull_one("step_3_local096", d, bad)
+                self.assertEqual(len(run.call_args_list), 1, bad)
+
+    def test_async_pull_rejects_unexpected_names(self):
+        mgr = self._mgr()
+        with patch.object(mgr, "_pull_one") as p:
+            mgr.pull_checkpoint_async("../etc")
+            p.assert_not_called()
+
+
+
+class TestStaleAdapters(unittest.TestCase):
+    """Adapters left in vLLM by an earlier run must not block or leak into a new run."""
+
+    def _mgr(self):
+        from run_agemem_training import ServerManager
+        return ServerManager(ssh_host="1.2.3.4", ssh_port=2222, served_model_name="qwen-27b")
+
+    def test_load_replaces_adapter_with_same_name(self):
+        mgr = self._mgr()
+        already = MagicMock(status_code=400, text="The lora adapter 'step_2_x' has already been loaded.")
+        ok = MagicMock(status_code=200, text="ok")
+        with patch("run_agemem_training.requests.post", side_effect=[already, ok, ok]) as post:
+            self.assertTrue(mgr.load_adapter_into_vllm("step_2_x", "/p"))
+            urls = [c[0][0] for c in post.call_args_list]
+            self.assertTrue(urls[0].endswith("/v1/load_lora_adapter"))
+            self.assertTrue(urls[1].endswith("/v1/unload_lora_adapter"))
+            self.assertTrue(urls[2].endswith("/v1/load_lora_adapter"))
+
+    def test_other_load_errors_still_fail(self):
+        mgr = self._mgr()
+        with patch("run_agemem_training.requests.post",
+                   return_value=MagicMock(status_code=500, text="boom")) as post:
+            self.assertFalse(mgr.load_adapter_into_vllm("step_2_x", "/p"))
+            self.assertEqual(len(post.call_args_list), 1)
+
+    def test_startup_clears_only_adapters(self):
+        mgr = self._mgr()
+        models = {"data": [
+            {"id": "qwen-27b", "parent": None},
+            {"id": "step_2_local194", "parent": "qwen-27b"},
+            {"id": "step_9_bq001", "parent": "qwen-27b"},
+        ]}
+        with patch("run_agemem_training.requests.get",
+                   return_value=MagicMock(json=lambda: models)), \
+                patch.object(mgr, "unload_adapter_from_vllm", return_value=True) as un:
+            self.assertEqual(mgr.unload_stale_adapters(), 2)
+            self.assertEqual([c[0][0] for c in un.call_args_list],
+                             ["step_2_local194", "step_9_bq001"])
+
+
+
+class TestStage3StepPenalty(unittest.TestCase):
+    """The round penalty applies to Stage 3 length only, above 15 steps."""
+
+    @staticmethod
+    def _traj(s1, s2, s3):
+        step = {"observation": "o", "response": "r", "action": "LOCAL_DB_SQL(q)"}
+        return {"question": "q", "final_done": True,
+                "tau_1": {"trajectory": [dict(step) for _ in range(s1)], "memory_store": []},
+                "tau_2": {"trajectory": [dict(step) for _ in range(s2)]},
+                "tau_3": {"trajectory": [dict(step) for _ in range(s3)]}}
+
+    def _penalty(self, s1, s2, s3):
+        rc = CompositeRewardCalculator()
+        _, bd = rc.calculate_reward(self._traj(s1, s2, s3), {"exec_acc": 1.0, "success": True})
+        return bd["p_penalty"], bd
+
+    def test_long_stage1_and_stage2_are_not_penalised(self):
+        p, bd = self._penalty(30, 30, 10)
+        self.assertEqual(p, 0.0)
+        self.assertEqual(bd["N_rounds"], 70)
+        self.assertEqual(bd["N_stage3"], 10)
+
+    def test_stage3_at_threshold_is_not_penalised(self):
+        self.assertEqual(self._penalty(5, 5, 15)[0], 0.0)
+
+    def test_stage3_over_threshold_is_penalised(self):
+        self.assertEqual(self._penalty(5, 5, 16)[0], CompositeRewardCalculator().P_rounds)
+
+    def test_short_rollout_no_longer_beats_long_exploration(self):
+        # 28 total steps vs 60 total steps, same Stage 3 length: same penalty (none)
+        self.assertEqual(self._penalty(13, 13, 2)[0], self._penalty(30, 28, 2)[0])
+
+
+
+class TestMemoryReward(unittest.TestCase):
+    """R_memory scores only what the rollout added / maintained, against the gold SQL."""
+
+    GOLD = ("SELECT c.collision_date, STRFTIME('%Y', c.collision_date) AS yr "
+            "FROM collisions c WHERE c.pcf_violation_category IS NOT NULL")
+
+    @staticmethod
+    def _mem(mid, content):
+        return {"memory_id": mid, "content": content, "metadata": {}, "timestamp": 0}
+
+    def _traj(self, initial, final, steps=None, gold=GOLD):
+        return {
+            "question": "Which year had the most collisions by violation category?",
+            "final_done": True,
+            "gold_sql": gold,
+            "initial_memory_store": initial,
+            "tau_1": {"trajectory": steps or [{"observation": "o", "response": "r", "action": "LOCAL_DB_SQL(q)"}],
+                      "memory_store": final},
+            "tau_2": {"trajectory": []},
+            "tau_3": {"trajectory": []},
+        }
+
+    def _calc(self, judge_reply="0.8"):
+        self.calls = []
+        def judge(prompt):
+            self.calls.append(prompt)
+            return judge_reply
+        return CompositeRewardCalculator(judge_fn=judge)
+
+    def test_weights_default_to_50_25_25(self):
+        rc = CompositeRewardCalculator()
+        self.assertEqual((rc.w_storage, rc.w_maintenance, rc.w_relevance), (0.5, 0.25, 0.25))
+
+    def test_only_added_memories_are_scored(self):
+        from spider_agent.training import memory_reward as mr
+        inherited = [self._mem("mem_old", "collisions table has collision_date")]
+        added = self._mem("mem_new", "Use STRFTIME('%Y', collision_date) to get the year")
+        t = self._traj(inherited, inherited + [added])
+        self.assertEqual([m["memory_id"] for m in mr.new_memories(t)], ["mem_new"])
+        rc = self._calc()
+        rc.compute_memory_reward(t)
+        self.assertIn("STRFTIME", self.calls[0].split("Predicted Supporting Facts:")[1])
+        self.assertNotIn("collisions table has", self.calls[0].split("Predicted Supporting Facts:")[1])
+
+    def test_inherited_store_alone_earns_nothing(self):
+        inherited = [self._mem("mem_old", "collisions table: collision_date, pcf_violation_category")]
+        rc = self._calc()
+        r = rc.compute_memory_reward(self._traj(inherited, inherited))
+        self.assertEqual(r, 0.0)
+        self.assertEqual(self.calls, [])            # nothing to judge, no API call
+        self.assertEqual(rc.last_memory_breakdown["new_memories"], 0)
+
+    def test_adding_a_useful_memory_beats_adding_nothing(self):
+        inherited = [self._mem("mem_old", "x")]
+        rc = self._calc("0.8")
+        nothing = rc.compute_memory_reward(self._traj(inherited, inherited))
+        added = rc.compute_memory_reward(self._traj(
+            inherited, inherited + [self._mem("m2", "collisions.pcf_violation_category; STRFTIME on collision_date")]))
+        self.assertGreater(added, nothing)
+
+    def test_storage_uses_judge_score_and_prompt_template(self):
+        rc = self._calc("0.85")
+        rc.compute_memory_reward(self._traj([], [self._mem("m1", "STRFTIME for year")]))
+        bd = rc.last_memory_breakdown
+        self.assertEqual(bd["r_storage"], 0.85)
+        self.assertTrue(bd["storage_judged"])
+        prompt = self.calls[0]
+        for needle in ["You are an expert judge evaluating the quality of supporting facts",
+                       "Question: Which year", "Answer: SELECT", "Expected Supporting Facts:",
+                       "`collisions`", "Predicted Supporting Facts:", "- STRFTIME for year",
+                       'Respond with only a number between 0.0 and 1.0 (e.g., "0.85").']:
+            self.assertIn(needle, prompt)
+
+    def test_relevance_is_gold_schema_overlap(self):
+        from spider_agent.training import memory_reward as mr
+        terms = mr.extract_gold_terms(self.GOLD)
+        self.assertEqual(terms["tables"], ["collisions"])
+        self.assertEqual(terms["functions"], ["STRFTIME"])
+        self.assertEqual(terms["columns"], ["collision_date", "pcf_violation_category"])
+        score, info = mr.gold_schema_overlap([self._mem("m", "collisions has collision_date")], self.GOLD)
+        self.assertAlmostEqual(score, 2 / 4)
+        # whole-identifier match only
+        score2, _ = mr.gold_schema_overlap([self._mem("m", "collision_dates and mycollisions")], self.GOLD)
+        self.assertEqual(score2, 0.0)
+
+    def test_no_gold_sql_is_neutral_and_makes_no_api_call(self):
+        rc = self._calc()
+        with_mem = self._traj([], [self._mem("m1", "anything")], gold=None)
+        without = self._traj([], [], gold=None)
+        self.assertEqual(rc.compute_memory_reward(with_mem), rc.compute_memory_reward(without))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(rc.last_memory_breakdown["has_gold_sql"])
+
+    def test_judge_failure_falls_back_to_neutral(self):
+        rc = CompositeRewardCalculator(judge_fn=lambda p: None)
+        rc.compute_memory_reward(self._traj([], [self._mem("m1", "unique text for failure case")]))
+        self.assertEqual(rc.last_memory_breakdown["r_storage"], 0.5)
+        self.assertFalse(rc.last_memory_breakdown["storage_judged"])
+
+    def test_parse_judge_score(self):
+        from spider_agent.training.memory_reward import parse_judge_score
+        self.assertEqual(parse_judge_score("0.85"), 0.85)
+        self.assertEqual(parse_judge_score('Score: "0.4"'), 0.4)
+        self.assertEqual(parse_judge_score("1.0"), 1.0)
+        self.assertEqual(parse_judge_score("1"), 1.0)
+        self.assertIsNone(parse_judge_score("no idea"))
+
+    # -- maintenance (effective calls only) --
+
+    def _steps(self, action, result):
+        return [{"observation": "start", "response": "r", "action": action},
+                {"observation": result, "response": "r", "action": "Terminate(output='x')"}]
+
+    def test_update_that_changes_content_counts(self):
+        from spider_agent.training.memory_reward import effective_maintenance
+        init = [self._mem("mem_a", "Year is stored as text")]
+        steps = self._steps('Update_memory(memory_id="mem_a", content="Use STRFTIME to extract the year from collision_date")',
+                            "Memory Updated: {'status': 'success', 'memory_id': 'mem_a'}")
+        score, stats = effective_maintenance(self._traj(init, init, steps))
+        self.assertEqual(score, 1.0)
+        self.assertEqual(stats["effective_updates"], 1)
+
+    def test_noop_update_and_failed_update_do_not_count(self):
+        from spider_agent.training.memory_reward import effective_maintenance
+        init = [self._mem("mem_a", "Year is stored as text")]
+        same = self._steps('Update_memory(memory_id="mem_a", content="Year is stored as text")',
+                           "Memory Updated: {'status': 'success', 'memory_id': 'mem_a'}")
+        self.assertEqual(effective_maintenance(self._traj(init, init, same))[0], 0.0)
+        missing = self._steps('Update_memory(memory_id="mem_zzz", content="brand new content here")',
+                              "Memory Updated: {'status': 'error', 'memory_id': 'mem_zzz'}")
+        self.assertEqual(effective_maintenance(self._traj(init, init, missing))[0], 0.0)
+
+    def test_delete_counts_only_for_near_duplicates(self):
+        from spider_agent.training.memory_reward import effective_maintenance
+        dup = [self._mem("mem_a", "Join Movie and Person through M_Cast on MID and PID"),
+               self._mem("mem_b", "Join Movie and Person through M_Cast on MID and PID columns")]
+        ok = "Memory Deleted: {'status': 'success', 'memory_id': 'mem_b'}"
+        steps = self._steps('Delete_memory(memory_id="mem_b")', ok)
+        self.assertEqual(effective_maintenance(self._traj(dup, dup[:1], steps))[0], 1.0)
+
+        distinct = [self._mem("mem_a", "Join Movie and Person through M_Cast"),
+                    self._mem("mem_b", "Revenue is stored in cents; divide by 100")]
+        steps = self._steps('Delete_memory(memory_id="mem_b")', ok)
+        self.assertEqual(effective_maintenance(self._traj(distinct, distinct[:1], steps))[0], 0.0)
+
+    def test_breakdown_is_exposed_for_the_results_file(self):
+        rc = self._calc("0.6")
+        _, bd = rc.calculate_reward(self._traj([], [self._mem("m1", "collisions STRFTIME")]),
+                                    {"exec_acc": 1.0, "success": True})
+        for key in ["r_storage", "r_maintenance", "r_relevance", "new_memories", "has_gold_sql"]:
+            self.assertIn(key, bd["memory"])
+
+
+
+class TestVllmContextOverflow(unittest.TestCase):
+    """Over-length vLLM requests shrink max_tokens and retry at once."""
+
+    OVERFLOW = ('{"error":{"message":"This model\'s maximum context length is 32768 tokens. However, you '
+                'requested 16384 output tokens and your prompt contains at least 16385 input tokens",'
+                '"type":"BadRequestError","param":null,"code":400}}')
+
+    def _resp(self, status, text=None, content="Action: Terminate(output='x')"):
+        r = MagicMock(status_code=status)
+        r.text = text or ""
+        if status == 200:
+            r.json.return_value = {"choices": [{"message": {"content": content},
+                                                "logprobs": {"content": [{"logprob": -0.5}]}}]}
+            r.raise_for_status.return_value = None
+        else:
+            err = Exception("400 Client Error")
+            err.response = r
+            r.json.return_value = json.loads(text)
+            r.raise_for_status.side_effect = err
+        return r
+
+    def _call(self, responses):
+        from spider_agent.agent import models
+        payload = {"model": "vllm/qwen-27b", "max_tokens": 16384, "temperature": 0.7, "top_p": 0.9,
+                   "messages": [{"role": "user", "content": "hello"}]}
+        # the request body is mutated between retries, so record max_tokens per call
+        budgets, queue = [], list(responses)
+
+        def fake_post(url, json=None, **kw):
+            budgets.append(json["max_tokens"])
+            return queue.pop(0)
+
+        with patch.dict(os.environ, {"VLLM_API_BASE": "http://x", "VLLM_MAX_MODEL_LEN": "32768"}), \
+                patch.object(models.requests, "post", side_effect=fake_post), \
+                patch.object(models.time, "sleep") as sleep:
+            out = models.call_llm(payload)
+        return out, budgets, sleep
+
+    def test_halves_budget_and_succeeds_without_sleeping(self):
+        out, budgets, sleep = self._call([self._resp(400, self.OVERFLOW), self._resp(400, self.OVERFLOW),
+                                          self._resp(200)])
+        self.assertTrue(out[0])
+        self.assertEqual(out[2], -0.5)
+        self.assertEqual(budgets, [16384, 8192, 4096])
+        sleep.assert_not_called()
+
+    def test_reports_context_exceeded_when_prompt_alone_is_too_long(self):
+        out, budgets, _ = self._call([self._resp(400, self.OVERFLOW)] * 6)
+        self.assertEqual(out[:2], (False, "context_length_exceeded"))
+        self.assertEqual(budgets, [16384, 8192, 4096, 2048, 1024])
+
+
+
+class TestMemoryOverflowPenalty(unittest.TestCase):
+    """The -0.5 overflow penalty depends only on text stored to long-term memory."""
+
+    @staticmethod
+    def _traj(obs_chars, new_memory_chars, inherited_chars=0):
+        inherited = [{"memory_id": "old", "content": "y" * inherited_chars}] if inherited_chars else []
+        added = [{"memory_id": "new", "content": "x" * new_memory_chars}] if new_memory_chars else []
+        step = {"observation": "o" * obs_chars, "response": "r", "action": "LOCAL_DB_SQL(q)"}
+        return {"question": "q", "final_done": True, "gold_sql": None,
+                "initial_memory_store": inherited,
+                "tau_1": {"trajectory": [step], "memory_store": inherited + added},
+                "tau_2": {"trajectory": []}, "tau_3": {"trajectory": [dict(step)]}}
+
+    def _bd(self, **kw):
+        return CompositeRewardCalculator().calculate_reward(self._traj(**kw), {"exec_acc": 1.0, "success": True})[1]
+
+    def test_long_transcript_is_not_penalised(self):
+        bd = self._bd(obs_chars=400_000, new_memory_chars=400)     # ~100k tokens read
+        self.assertEqual(bd["p_penalty"], 0.0)
+        self.assertGreater(bd["T_used"], 16000)
+
+    def test_oversized_memory_writes_are_penalised(self):
+        bd = self._bd(obs_chars=100, new_memory_chars=8_004)       # 2,001 tokens stored
+        self.assertEqual(bd["p_penalty"], CompositeRewardCalculator().P_overflow)
+        self.assertEqual(bd["T_memory"], 2001)
+
+    def test_at_threshold_is_not_penalised(self):
+        self.assertEqual(self._bd(obs_chars=100, new_memory_chars=8_000)["p_penalty"], 0.0)
+
+    def test_inherited_memories_do_not_count(self):
+        bd = self._bd(obs_chars=100, new_memory_chars=400, inherited_chars=50_000)
+        self.assertEqual(bd["p_penalty"], 0.0)
+        self.assertEqual(bd["T_memory"], 100)
+
+
+
+class TestLocalAdapterRetention(unittest.TestCase):
+    """Laptop keeps every 10th adapter plus the newest; earlier runs are untouched."""
+
+    def _run(self, names, keep_every=10, preexisting=()):
+        from run_agemem_training import ServerManager
+        mgr = ServerManager(ssh_host="1.2.3.4", ssh_port=2222, keep_local_every=keep_every)
+        d = tempfile.mkdtemp()
+        dest = os.path.join(d, "checkpoints")
+        os.makedirs(dest)
+        for n in preexisting:
+            os.makedirs(os.path.join(dest, n))
+
+        def fake_scp(cmd, **kw):
+            if cmd[0] == "scp":
+                os.makedirs(os.path.join(cmd[-1], os.path.basename(cmd[-2])), exist_ok=True)
+            return MagicMock(returncode=0, stderr="", stdout="")
+
+        with patch("run_agemem_training.subprocess.run", side_effect=fake_scp):
+            for n in names:
+                self.assertTrue(mgr._pull_one(n, d, None))
+        return sorted(os.listdir(dest))
+
+    def test_keeps_multiples_of_ten_and_newest(self):
+        names = [f"step_{i}_t{i}" for i in range(1, 24)]
+        self.assertEqual(self._run(names), ["step_10_t10", "step_20_t20", "step_23_t23"])
+
+    def test_adapters_from_earlier_runs_are_never_deleted(self):
+        kept = self._run(["step_1_a", "step_2_b", "step_3_c"],
+                         preexisting=["step_11_bq310", "step_9_local070", "auto_latest"])
+        self.assertEqual(kept, ["auto_latest", "step_11_bq310", "step_3_c", "step_9_local070"])
+
+    def test_zero_keeps_everything(self):
+        self.assertEqual(len(self._run([f"step_{i}_t" for i in range(1, 6)], keep_every=0)), 5)
+
+    def test_failed_pull_prunes_nothing(self):
+        from run_agemem_training import ServerManager
+        mgr = ServerManager(ssh_host="1.2.3.4", ssh_port=2222)
+        d = tempfile.mkdtemp()
+        dest = os.path.join(d, "checkpoints")
+        os.makedirs(os.path.join(dest, "step_1_a"))
+        mgr._pulled_this_run = ["step_1_a"]
+        with patch("run_agemem_training.subprocess.run",
+                   return_value=MagicMock(returncode=1, stderr="boom", stdout="")):
+            self.assertFalse(mgr._pull_one("step_2_b", d, None))
+        self.assertEqual(os.listdir(dest), ["step_1_a"])
+
+
+class TestTrainerTruncation(unittest.TestCase):
+    """The trainer's context shortening must always leave a user turn."""
+
+    @staticmethod
+    def _load():
+        import ast
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "local_server.py"), encoding="utf-8").read()
+        tree = ast.parse(src)
+        wanted = [n for n in tree.body
+                  if (isinstance(n, ast.FunctionDef) and n.name == "_truncate_messages")
+                  or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_TRUNCATION_MARK")]
+        ns = {"List": list, "Dict": dict}
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "local_server_excerpt", "exec"), ns)
+        return ns["_truncate_messages"]
+
+    def test_last_turn_survives_when_everything_is_too_long(self):
+        trunc = self._load()
+        msgs = [{"role": "system", "content": "s" * 3000},
+                {"role": "user", "content": "old " * 20000},
+                {"role": "assistant", "content": "a" * 3000},
+                {"role": "user", "content": "HEAD" + "x" * 300000 + "TAIL"}]
+        out = trunc(msgs, "response", 16384)
+        self.assertEqual([m["role"] for m in out], ["system", "user"])
+        self.assertTrue(out[-1]["content"].startswith("HEAD"))
+        self.assertTrue(out[-1]["content"].endswith("TAIL"))
+        self.assertIn("shortened for training", out[-1]["content"])
+        self.assertLess(sum(len(m["content"]) for m in out) // 3, 16384)
+        self.assertEqual(len(msgs[-1]["content"]), 300008)        # input not mutated
+
+    def test_short_context_is_unchanged(self):
+        trunc = self._load()
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "a"}, {"role": "user", "content": "obs"}]
+        self.assertEqual(trunc(msgs, "r", 16384), msgs)
+
+    def test_oldest_turns_go_first(self):
+        trunc = self._load()
+        msgs = [{"role": "system", "content": "sys"}] + \
+               [{"role": "user" if i % 2 == 0 else "assistant", "content": f"{i}:" + "y" * 9000} for i in range(9)]
+        out = trunc(msgs, "r", 8000)
+        self.assertEqual(out[0]["content"], "sys")
+        self.assertTrue(out[-1]["content"].startswith("8:"))
+        self.assertLess(len(out), len(msgs))
+
+
+
+class TestCorrectnessDominatesReward(unittest.TestCase):
+    """A correct rollout must always score above an incorrect one."""
+
+    def test_defaults_satisfy_the_guarantee(self):
+        rc = CompositeRewardCalculator()
+        self.assertEqual((rc.w_task, rc.w_context, rc.w_memory), (0.6, 0.2, 0.2))
+        self.assertEqual((rc.P_rounds, rc.P_overflow), (-0.3, -0.2))
+        gap = 2 * rc.w_task                      # R_task is +1 or -1
+        everything_else = rc.w_context + rc.w_memory + abs(rc.P_rounds) + abs(rc.P_overflow)
+        self.assertGreater(gap, everything_else)
+
+    def test_worst_correct_beats_best_incorrect(self):
+        rc = CompositeRewardCalculator()
+        worst_correct = rc.compute_total_reward(1.0, 0.0, 0.0, rc.P_rounds + rc.P_overflow)
+        best_incorrect = rc.compute_total_reward(-1.0, 1.0, 1.0, 0.0)
+        self.assertGreater(worst_correct, best_incorrect)
+
+    def test_ga032_case_now_ranks_the_correct_rollout_first(self):
+        rc = CompositeRewardCalculator()
+        correct_slow = rc.compute_total_reward(1.0, 0.60, 0.38, rc.P_rounds)
+        wrong = [rc.compute_total_reward(-1.0, 0.67, 0.62, 0.0),
+                 rc.compute_total_reward(-1.0, 0.61, 0.38, 0.0),
+                 rc.compute_total_reward(-1.0, 0.63, 0.38, rc.P_rounds)]
+        self.assertGreater(correct_slow, max(wrong))
+
+    def test_slow_correct_still_scores_below_quick_correct(self):
+        rc = CompositeRewardCalculator()
+        self.assertLess(rc.compute_total_reward(1.0, 0.6, 0.4, rc.P_rounds),
+                        rc.compute_total_reward(1.0, 0.6, 0.4, 0.0))
+
+
+
+class TestCdCommandOutput(unittest.TestCase):
+    """'cd DIR && cmd' must return cmd's output instead of a canned message."""
+
+    def _ctl(self, output=b"col_a,col_b\n1,2"):
+        from spider_agent.controllers.python import PythonController
+        container = MagicMock()
+        container.exec_run.return_value = (0, output)
+        ctl = PythonController.__new__(PythonController)
+        ctl.container = container
+        ctl.work_dir = "/workspace"
+        ctl.update_working_directory = lambda cur, target: target if target.startswith("/") else cur.rstrip("/") + "/" + target
+        return ctl, container
+
+    def test_cd_and_command_returns_output(self):
+        ctl, container = self._ctl()
+        out = ctl.execute_command("cd /workspace/sub && python3 query.py")
+        self.assertEqual(out, "col_a,col_b\n1,2")
+        self.assertEqual(ctl.work_dir, "/workspace/sub")
+        self.assertEqual(container.exec_run.call_args[0][0], ["bash", "-c", "cd /workspace/sub && python3 query.py"])
+
+    def test_cd_semicolon_command_returns_output(self):
+        ctl, _ = self._ctl(b"hello")
+        self.assertEqual(ctl.execute_command("cd data; cat x.txt"), "hello")
+        self.assertEqual(ctl.work_dir, "/workspace/data")
+
+    def test_plain_cd_keeps_directory_message(self):
+        ctl, _ = self._ctl(b"")
+        out = ctl.execute_command("cd /tmp")
+        self.assertIn("change directory to /tmp", out)
+        self.assertEqual(ctl.work_dir, "/tmp")
+
+    def test_non_cd_command_unchanged(self):
+        ctl, _ = self._ctl(b"ok")
+        self.assertEqual(ctl.execute_command("ls -la"), "ok")
+
+
+class TestAnswerOnlyFromStage3(unittest.TestCase):
+    """A result.csv written before Stage 3 is removed so Stage 3 must produce it."""
+
+    def _pipeline(self, exists):
+        from spider_agent.training.pipeline import AgeMemPipeline
+        pl = AgeMemPipeline.__new__(AgeMemPipeline)
+        env = MagicMock()
+        env.work_dir = "/workspace"
+        env.controller.execute_command.return_value = "removed" if exists else "none"
+        pl.env = env
+        return pl, env
+
+    def test_early_result_is_removed(self):
+        pl, env = self._pipeline(exists=True)
+        self.assertTrue(pl._discard_early_result("Stage 2"))
+        cmd = env.controller.execute_command.call_args[0][0]
+        self.assertIn("rm -f /workspace/result.csv", cmd)
+        self.assertFalse(cmd.strip().startswith("cd "))
+
+    def test_no_file_reports_false(self):
+        pl, _ = self._pipeline(exists=False)
+        self.assertFalse(pl._discard_early_result("Stage 2"))
+
+    def test_without_env_does_nothing(self):
+        from spider_agent.training.pipeline import AgeMemPipeline
+        pl = AgeMemPipeline.__new__(AgeMemPipeline)
+        pl.env = None
+        self.assertFalse(pl._discard_early_result("Stage 1"))
+
+    def test_pipeline_discards_after_stage_1_and_2_but_not_3(self):
+        from spider_agent.training.pipeline import AgeMemPipeline
+        pl = AgeMemPipeline.__new__(AgeMemPipeline)
+        order = []
+        pl.env = MagicMock()
+        pl.agent = MagicMock()
+        pl.agent.memory_store.memories = {}
+        pl.distractor_gen = MagicMock()
+        pl.run_stage_1 = lambda *a, **k: order.append("s1") or {}
+        pl.run_stage_2 = lambda *a, **k: order.append("s2") or {}
+        pl.run_stage_3 = lambda *a, **k: order.append("s3") or ({}, True, "result.csv")
+        pl._discard_early_result = lambda stage: order.append("discard " + stage) or False
+        out = pl.run_unified_pipeline({"instance_id": "t", "question": "q"})
+        self.assertEqual(order, ["s1", "discard Stage 1", "s2", "discard Stage 2", "s3"])
+        self.assertEqual(out["early_result_discarded"], {"stage_1": False, "stage_2": False})
+
+    def test_stage2_prompt_tells_the_agent(self):
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "spider_agent", "training", "pipeline.py"), encoding="utf-8").read()
+        self.assertIn("Do NOT write the final answer file (result.csv) in this stage", src)
+
+
+class TestTemperatureFlag(unittest.TestCase):
+    def test_default_is_0_9_and_reaches_the_agent(self):
+        import inspect
+        import run_agemem_training as rat
+        self.assertEqual(inspect.signature(rat._run_single_rollout).parameters["temperature"].default, 0.9)
+        self.assertEqual(inspect.signature(rat.run_grpo_training_loop).parameters["temperature"].default, 0.9)
+        src = inspect.getsource(rat._run_single_rollout)
+        self.assertIn("temperature=temperature", src)
+
+
+
+class TestOversizedObservationDoesNotLoop(unittest.TestCase):
+    """When the observation alone overflows the context, shorten it instead of retrying forever."""
+
+    def _agent(self, history):
+        from spider_agent.agent import agents
+        a = agents.PromptAgent.__new__(agents.PromptAgent)
+        a.history_messages = history
+        a.model, a.max_tokens, a.top_p, a.temperature = "vllm/x", 16384, 0.9, 0.9
+        a.observations, a.actions, a.thoughts, a.responses = [], [], [], []
+        a.logprobs, a.training_steps = [], []
+        a.parse_action = lambda text: MagicMock(name="action")
+        a._add_message = lambda *args, **kw: None
+        return agents, a
+
+    def test_huge_observation_is_shortened_until_it_fits(self):
+        sys_only = [{"role": "system", "content": [{"type": "text", "text": "sys"}]}]
+        agents, a = self._agent(sys_only)
+        seen = []
+
+        def fake_llm(payload):
+            obs_len = len(payload["messages"][-1]["content"][0]["text"])
+            seen.append(obs_len)
+            if obs_len > 20_000:
+                return False, "context_length_exceeded", None
+            return True, "Thought: ok\nAction: Terminate(output='x')", -1.0
+
+        with patch.object(agents, "call_llm", side_effect=fake_llm):
+            response, action = a.predict("HEAD" + "x" * 100_000 + "TAIL")
+        self.assertIn("Terminate", response)
+        self.assertGreater(len(seen), 1)
+        self.assertLess(seen[-1], 20_000)
+        self.assertTrue(all(b < a_ for a_, b in zip(seen, seen[1:])))   # strictly shrinking
+        saved = a.training_steps[-1]["messages"][-1]["content"]
+        self.assertIn("HEAD", saved)
+        self.assertIn("TAIL", saved)
+        self.assertIn("shortened", saved)
+
+    def test_history_is_trimmed_before_the_observation(self):
+        history = [{"role": "system", "content": [{"type": "text", "text": "sys"}]}] + \
+                  [{"role": "user", "content": [{"type": "text", "text": f"turn {i}"}]} for i in range(6)]
+        agents, a = self._agent(history)
+        calls = {"n": 0}
+
+        def fake_llm(payload):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return False, "context_length_exceeded", None
+            return True, "Action: Terminate(output='x')", None
+
+        with patch.object(agents, "call_llm", side_effect=fake_llm):
+            a.predict("short observation")
+        self.assertEqual(len(a.history_messages), 5)   # dropped two old turns, kept obs whole
+        self.assertIn("short observation", a.training_steps[-1]["messages"][-1]["content"])
+
+    def test_gives_up_instead_of_looping_forever(self):
+        sys_only = [{"role": "system", "content": [{"type": "text", "text": "sys"}]}]
+        agents, a = self._agent(sys_only)
+        with patch.object(agents, "call_llm", return_value=(False, "unknown_error", None)):
+            with self.assertRaises(Exception) as ctx:
+                a.predict("obs")
+        self.assertIn("giving up", str(ctx.exception))
+
+    def test_tiny_observation_that_still_does_not_fit_raises(self):
+        sys_only = [{"role": "system", "content": [{"type": "text", "text": "sys"}]}]
+        agents, a = self._agent(sys_only)
+        with patch.object(agents, "call_llm", return_value=(False, "context_length_exceeded", None)):
+            with self.assertRaises(Exception) as ctx:
+                a.predict("x" * 50_000)
+        self.assertIn("giving up", str(ctx.exception))
+
+
+
+class TestStage3ResultReminder(unittest.TestCase):
+    """First Terminate without result.csv gets one reminder; the second one ends the rollout."""
+
+    WRITE = "write-result"
+
+    def _agent(self, script, require=True, max_steps=30):
+        from spider_agent.agent import agents
+        from spider_agent.agent.action import Terminate
+        a = agents.PromptAgent.__new__(agents.PromptAgent)
+        a.max_steps = max_steps
+        a.observations, a.actions, a.thoughts, a.responses, a.logprobs, a.training_steps = [], [], [], [], [], []
+        a.require_result_file = require
+        a.result_reminder_step = None
+        mnt = tempfile.mkdtemp()
+        env = MagicMock()
+        env.mnt_dir = mnt
+        seen_obs = []
+
+        def step(action):
+            if isinstance(action, Terminate):
+                return "Terminate", True
+            if action == self.WRITE:
+                open(os.path.join(mnt, "result.csv"), "w").write("a\n1\n")
+            return "ok", False
+
+        env.step.side_effect = step
+        a.env = env
+        queue = list(script)
+
+        def predict(obs):
+            seen_obs.append(obs)
+            a.observations.append(obs)
+            item = queue.pop(0)
+            act = Terminate(output="result.csv") if item == "T" else (self.WRITE if item == "W" else f"other-{len(seen_obs)}")
+            return "response", act
+
+        a.predict = predict
+        return a, env, mnt, seen_obs
+
+    def test_terminate_with_file_is_accepted_immediately(self):
+        a, env, mnt, seen = self._agent(["W", "T"])
+        done, result = a.run()
+        self.assertTrue(done)
+        self.assertIsNone(a.result_reminder_step)
+        self.assertEqual(len(seen), 2)
+
+    def test_first_terminate_without_file_gets_one_reminder(self):
+        from spider_agent.agent.agents import RESULT_REMINDER
+        a, env, mnt, seen = self._agent(["x", "T", "W", "T"])
+        done, result = a.run()
+        self.assertTrue(done)
+        self.assertEqual(a.result_reminder_step, 2)
+        self.assertEqual(seen[2], RESULT_REMINDER)
+        self.assertTrue(os.path.exists(os.path.join(mnt, "result.csv")))
+        self.assertEqual(RESULT_REMINDER,
+                         "result.csv was not found in workspace folder, write your answer before terminating")
+
+    def test_second_terminate_without_file_ends_the_rollout(self):
+        a, env, mnt, seen = self._agent(["T", "T"])
+        done, result = a.run()
+        self.assertTrue(done)                         # ended, will be scored wrong (no file)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(os.path.exists(os.path.join(mnt, "result.csv")))
+        self.assertEqual(a.result_reminder_step, 1)
+
+    def test_reminder_on_last_budget_step_grants_two_more_steps(self):
+        a, env, mnt, seen = self._agent(["x", "x", "T", "W", "T"], max_steps=3)
+        done, _ = a.run()
+        self.assertTrue(done)
+        self.assertEqual(len(seen), 5)
+        self.assertTrue(os.path.exists(os.path.join(mnt, "result.csv")))
+
+    def test_extra_steps_are_capped_at_two(self):
+        a, env, mnt, seen = self._agent(["x", "x", "T", "x", "x", "x", "x"], max_steps=3)
+        done, _ = a.run()
+        self.assertFalse(done)
+        self.assertEqual(len(seen), 5)               # 3 budget steps + 2 extra
+
+    def test_reminder_only_in_stage_3(self):
+        a, env, mnt, seen = self._agent(["T"], require=False)
+        done, _ = a.run()
+        self.assertTrue(done)
+        self.assertIsNone(a.result_reminder_step)
+
+    def test_steps_after_reminder_do_not_count_towards_penalty(self):
+        rc = CompositeRewardCalculator()
+        step = {"observation": "o", "response": "r", "action": "LOCAL_DB_SQL(q)"}
+        def traj(n3, reminder):
+            return {"question": "q", "final_done": True, "gold_sql": None,
+                    "tau_1": {"trajectory": [dict(step)], "memory_store": []},
+                    "tau_2": {"trajectory": []},
+                    "tau_3": {"trajectory": [dict(step) for _ in range(n3)], "result_reminder_step": reminder}}
+        ok = {"exec_acc": 1.0, "success": True}
+        _, with_reminder = rc.calculate_reward(traj(17, 15), ok)    # 15 steps + 2 after the reminder
+        self.assertEqual(with_reminder["N_stage3"], 15)
+        self.assertEqual(with_reminder["p_penalty"], 0.0)
+        self.assertTrue(with_reminder["result_reminder_fired"])
+        _, without = rc.calculate_reward(traj(17, None), ok)
+        self.assertEqual(without["N_stage3"], 17)
+        self.assertEqual(without["p_penalty"], rc.P_rounds)
+
+
+
 if __name__ == "__main__":
     unittest.main()

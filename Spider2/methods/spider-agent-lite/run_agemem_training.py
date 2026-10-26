@@ -1,4 +1,4 @@
-#!/usr/in/env python3
+#!/usr/bin/env python3
 import os
 import re
 import sys
@@ -15,12 +15,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 
-import re uests
+import requests
 
 import pandas as pd
 from tqdm import tqdm
 
-# Ensure local imports work correctly
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from spider_agent.agent.agents import AgeMemAgent
@@ -31,7 +30,6 @@ from spider_agent.training.grpo_trainer import GRPOTrainingClient
 from spider_agent.agent.action import get_memory_tools_json_schemas
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 
-# Configure logging (both console and logs/*.log file)
 os.makedirs("logs", exist_ok=True)
 datetime_str = datetime.now().strftime("%Y%m%d_%H%M%S")
 log_file_path = os.path.join("logs", f"agemem_training_{datetime_str}.log")
@@ -47,113 +45,222 @@ logging.basicConfig(
 logger = logging.getLogger("run_agemem_training")
 
 
-class PhaseManager:
-    """Automates vLLM <-> local_server.py switching on a remote GPU via SSH.
+# ---------------------------------------------------------------------------
+# Adapter key patching for vLLM multimodal wrapper
+# ---------------------------------------------------------------------------
 
-    Rollout phase:  vLLM serves fast inference with logprobs.
-    Training phase: local_server.py loads the model with QLoRA for GRPO updates.
-    Both bind to the same port; only one runs at a time.
+def patch_adapter_keys_for_vllm(src_dir: str, dst_dir: str) -> str:
+    """Copy a PEFT adapter from *src_dir* to *dst_dir*, rewriting keys so
+    ``base_model.model.model.layers.*`` becomes
+    ``base_model.model.language_model.model.layers.*``.
+
+    Returns *dst_dir* on success.
+    """
+    import shutil
+    try:
+        import safetensors.torch as st
+    except ImportError:
+        logger.warning("safetensors not installed on laptop; falling back to remote patching")
+        return src_dir
+
+    os.makedirs(dst_dir, exist_ok=True)
+    weights_src = os.path.join(src_dir, "adapter_model.safetensors")
+    config_src = os.path.join(src_dir, "adapter_config.json")
+
+    if not os.path.exists(weights_src):
+        logger.warning(f"No adapter_model.safetensors in {src_dir}")
+        return src_dir
+
+    tensors = st.load_file(weights_src)
+    new_tensors = {}
+    for key, value in tensors.items():
+        new_key = key.replace(
+            "base_model.model.model.", "base_model.model.language_model.model."
+        )
+        new_tensors[new_key] = value
+
+    st.save_file(new_tensors, os.path.join(dst_dir, "adapter_model.safetensors"))
+    if os.path.exists(config_src):
+        shutil.copy2(config_src, os.path.join(dst_dir, "adapter_config.json"))
+    logger.info(f"Patched adapter keys: {src_dir} -> {dst_dir} ({len(new_tensors)} tensors)")
+    return dst_dir
+
+
+# ---------------------------------------------------------------------------
+# ServerManager — two persistent servers, never killed by the loop
+# ---------------------------------------------------------------------------
+
+MEMORY_TOOL_ACTIONS = (
+    "Add_memory", "Update_memory", "Delete_memory", "Retrieve_memory",
+    "Summary_context", "Filter_context",
+)
+_MEMORY_ACTION_RE = re.compile(r"^(?:%s)\b" % "|".join(MEMORY_TOOL_ACTIONS))
+
+
+def select_training_steps(
+    candidates: List[Dict[str, Any]],
+    max_steps: int,
+    final_steps_per_rollout: int = 3,
+    final_share: float = 0.3,
+    seed: Any = 0,
+) -> List[Dict[str, Any]]:
+    """Cap the per-task training set at ``max_steps``, favouring memory-tool and
+    final-answer steps.
+
+    Each candidate carries ``rollout``, ``stage``, ``step_idx`` and ``action``.
+    Classes, in priority order:
+      final  — the last ``final_steps_per_rollout`` Stage 3 steps of each rollout
+      memory — memory / context tool calls (MEMORY_TOOL_ACTIONS)
+      other  — everything else (mostly SQL exploration)
+    Up to ``final_share`` of the cap is reserved for final steps, the rest goes to
+    memory steps, and unused quota flows to the next class. Within a class, steps
+    are taken round-robin across rollouts so every rollout (positive and negative
+    advantage) stays represented. Original order is preserved in the result.
+    """
+    if max_steps is None or max_steps <= 0 or len(candidates) <= max_steps:
+        for c in candidates:
+            c.setdefault("select_class", "all")
+        return candidates
+
+    import random
+    rng = random.Random(str(seed))
+
+    last_tau3: Dict[Any, List[int]] = {}
+    for i, c in enumerate(candidates):
+        if c.get("stage") == "tau_3":
+            last_tau3.setdefault(c.get("rollout"), []).append(i)
+    final_idx = set()
+    for idxs in last_tau3.values():
+        final_idx.update(idxs[-final_steps_per_rollout:])
+
+    classes: Dict[str, Dict[Any, List[int]]] = {"final": {}, "memory": {}, "other": {}}
+    for i, c in enumerate(candidates):
+        if i in final_idx:
+            cls = "final"
+        elif _MEMORY_ACTION_RE.match(str(c.get("action", ""))):
+            cls = "memory"
+        else:
+            cls = "other"
+        c["select_class"] = cls
+        classes[cls].setdefault(c.get("rollout"), []).append(i)
+
+    # Order inside each rollout: final = latest first; memory / other = random
+    for r, idxs in classes["final"].items():
+        idxs.reverse()
+    for cls in ("memory", "other"):
+        for r in sorted(classes[cls], key=str):
+            rng.shuffle(classes[cls][r])
+
+    def round_robin(per_rollout: Dict[Any, List[int]], quota: int) -> List[int]:
+        picked = []
+        queues = [list(per_rollout[r]) for r in sorted(per_rollout, key=str)]
+        while quota > 0 and any(queues):
+            for q in queues:
+                if q and quota > 0:
+                    picked.append(q.pop(0))
+                    quota -= 1
+        return picked
+
+    chosen: List[int] = []
+    final_quota = max(1, int(round(max_steps * final_share)))
+    chosen += round_robin(classes["final"], final_quota)
+    chosen += round_robin(classes["memory"], max_steps - len(chosen))
+    if len(chosen) < max_steps:
+        left = {r: [i for i in idxs if i not in set(chosen)] for r, idxs in classes["final"].items()}
+        chosen += round_robin(left, max_steps - len(chosen))
+    chosen += round_robin(classes["other"], max_steps - len(chosen))
+
+    return [candidates[i] for i in sorted(chosen)]
+
+
+
+class ServerManager:
+    """Manages two long-lived servers on a remote GPU machine:
+      - GPU 0, port 8000: vLLM inference with LoRA hot-loading
+      - GPU 1, port 8001: persistent LoRA trainer
+
+    Servers are started once and never killed during the loop. A separate
+    stop() method kills only the recorded PIDs.
     """
 
-    def __init__(self, ssh_host, ssh_port=22, model_path="Qwen/Qwen3.8-27B",
-                 tp=2, max_model_len=16384, dtype="bfloat16", serve_port=8000,
-                 local_server_path="/workspace/local_server.py",
-                 health_url=None):
+    VLLM_PID_FILE = "/workspace/.vllm.pid"
+    TRAINER_PID_FILE = "/workspace/.trainer.pid"
+
+    DEFAULT_VLLM_MODEL = "RedHatAI/Qwen3.8-27B-INT4"
+    DEFAULT_TRAINER_MODEL = "Qwen/Qwen3.8-27B"
+    DEFAULT_SERVED_NAME = "qwen-27b"
+
+    def __init__(
+        self,
+        ssh_host: str,
+        ssh_port: int = 22,
+        trainer_model_path: str = DEFAULT_TRAINER_MODEL,
+        vllm_model_path: str = DEFAULT_VLLM_MODEL,
+        served_model_name: str = DEFAULT_SERVED_NAME,
+        max_model_len: int = 32768,
+        vllm_port: int = 8000,
+        trainer_port: int = 8001,
+        local_server_path: str = "/workspace/local_server.py",
+        vllm_health_url: str = "http://localhost:8000",
+        trainer_health_url: str = "http://localhost:8001",
+        startup_timeout: int = 900,
+        resume_adapter: Optional[str] = None,
+        keep_local_every: int = 10,
+    ):
         self.ssh_host = ssh_host
         self.ssh_port = ssh_port
-        self.model_path = model_path
-        self.tp = tp
+        self.trainer_model_path = trainer_model_path
+        self.vllm_model_path = vllm_model_path
+        self.served_model_name = served_model_name
         self.max_model_len = max_model_len
-        self.dtype = dtype
-        self.serve_port = serve_port
+        self.vllm_port = vllm_port
+        self.trainer_port = trainer_port
         self.local_server_path = local_server_path
-        self.health_url = health_url or f"http://localhost:{serve_port}"
-        self.current_phase = None
+        self.vllm_health_url = vllm_health_url
+        self.trainer_health_url = trainer_health_url
+        self.startup_timeout = startup_timeout
+        self.resume_adapter = resume_adapter
+        # Local adapter retention: keep every Nth step plus the newest (0 = keep all).
+        # Only adapters pulled by THIS run are ever pruned.
+        self.keep_local_every = keep_local_every
+        self._pulled_this_run: List[str] = []
 
-    def _ssh(self, cmd, timeout=30, fire_and_forget=False):
-        full = ["ssh", "-p", str(self.ssh_port),
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "ConnectTimeout=10",
-                f"root@{self.ssh_host}", cmd]
-        if fire_and_forget:
-            proc = subprocess.Popen(
-                full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-            )
-            time.sleep(3)
-            proc.terminate()
-            return None
-        return subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+    # -- SSH helpers --
 
-    def _kill_gpu_processes(self):
-        """Kill all GPU-holding processes and poll until GPUs are clear.
-        Returns True if GPUs are clear (<500 MiB each), False if stuck."""
-        self.current_phase = None
-        kill_cmd = (
-            "kill -9 $(ss -tlnp 2>/dev/null | grep ':{port} ' | grep -oP 'pid=\\d+' | grep -oP '\\d+') 2>/dev/null; "
-            "pkill -9 -f 'vllm' 2>/dev/null; "
-            "pkill -9 -f 'local_server' 2>/dev/null; "
-            "pkill -9 -f 'ray::' 2>/dev/null; "
-            "pkill -9 -f 'multiprocessing' 2>/dev/null; "
-            "sleep 2; "
-            "for PID in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null); do "
-            "  PGID=$(ps -o pgid= -p $PID 2>/dev/null | tr -d ' '); "
-            "  [ -n \"$PGID\" ] && kill -9 -$PGID 2>/dev/null; "
-            "  kill -9 $PID 2>/dev/null; "
-            "done; "
-            "sleep 1; "
-            "ls -la /proc/*/fd/* 2>/dev/null | grep /dev/nvidia | awk -F/ '{{print $3}}' | sort -u | xargs -r kill -9 2>/dev/null"
-        ).format(port=self.serve_port)
-        self._ssh(kill_cmd, timeout=60)
-
-        max_attempts = 4
-        for attempt in range(max_attempts):
-            time.sleep(3 if attempt < 2 else 5)
-            mem_values = self._gpu_mem_mib()
-            if mem_values is None:
-                logger.warning("PhaseManager: nvidia-smi failed, cannot verify GPU state.")
-                continue
-            if all(m <= 500 for m in mem_values):
-                logger.info(f"PhaseManager: GPUs clear — {mem_values} MiB used.")
-                return True
-            logger.warning(
-                f"PhaseManager: GPU memory still in use (attempt {attempt+1}/{max_attempts}): "
-                f"{mem_values} MiB — killing remaining compute PIDs..."
-            )
-            self._ssh(
-                "nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null "
-                "| xargs -r kill -9 2>/dev/null; "
-                "ls -la /proc/*/fd/* 2>/dev/null | grep /dev/nvidia | awk -F/ '{print $3}' | sort -u | xargs -r kill -9 2>/dev/null",
-                timeout=15,
-            )
-
-        logger.error(
-            f"PhaseManager: GPUs NOT clear after all kill attempts (mem={mem_values} MiB). "
-            "Likely need to restart the Vast.ai instance."
-        )
-        return False
-
-    def _gpu_mem_mib(self):
-        """Query per-GPU memory usage in MiB. Returns list of ints or None."""
-        r = self._ssh(
-            "nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits",
-            timeout=15,
-        )
-        if not r.stdout or r.returncode != 0:
-            return None
-        values = [
-            int(x.strip())
-            for x in r.stdout.strip().split("\n")
-            if x.strip().isdigit()
+    def _ssh(self, cmd: str, timeout: int = 30) -> Optional[subprocess.CompletedProcess]:
+        full = [
+            "ssh", "-p", str(self.ssh_port),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "ConnectTimeout=10",
+            f"root@{self.ssh_host}",
+            cmd,
         ]
-        return values if values else None
+        try:
+            return subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning(f"SSH command timed out ({timeout}s): {cmd[:80]}...")
+            return None
 
-    def _wait_ready(self, path="/health", timeout=600):
-        url = f"{self.health_url}{path}"
+    def _ssh_detached(self, cmd: str, pid_file: str, log_file: str):
+        """Launch *cmd* fully detached via setsid, redirect all streams, write PID."""
+        # setsid ensures a new session; all three streams go to log_file or /dev/null
+        wrapper = (
+            f"setsid nohup env {cmd} > {log_file} 2>&1 < /dev/null & "
+            f"echo $! > {pid_file}"
+        )
+        result = self._ssh(wrapper, timeout=15)
+        if result is None:
+            logger.warning("SSH detached launch may have timed out (expected for background start)")
+        return result
+
+    # -- Health checks --
+
+    def _wait_healthy(self, url: str, path: str, timeout: int) -> bool:
+        full_url = f"{url}{path}"
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                r = requests.get(url, timeout=5)
+                r = requests.get(full_url, timeout=5)
                 if r.status_code == 200:
                     return True
             except Exception:
@@ -161,84 +268,303 @@ class PhaseManager:
             time.sleep(5)
         return False
 
-    def ensure_vllm(self):
-        if self.current_phase == "vllm":
-            try:
-                r = requests.get(f"{self.health_url}/v1/models", timeout=5)
-                if r.status_code == 200:
-                    return True
-            except Exception:
-                pass
-        return self._start_vllm()
-
-    def _start_vllm(self):
-        logger.info("PhaseManager: killing all GPU processes and starting vLLM...")
-        if not self._kill_gpu_processes():
-            logger.error("PhaseManager: cannot start vLLM — GPUs still occupied.")
+    def _is_healthy(self, url: str, path: str) -> bool:
+        try:
+            r = requests.get(f"{url}{path}", timeout=5)
+            return r.status_code == 200
+        except Exception:
             return False
+
+    # -- Server lifecycle --
+
+    def ensure_servers(self) -> bool:
+        """Check both servers, start whichever is missing. Returns True if both healthy."""
+        vllm_ok = self._is_healthy(self.vllm_health_url, "/v1/models")
+        trainer_ok = self._is_healthy(self.trainer_health_url, "/health")
+
+        if vllm_ok:
+            logger.info("vLLM server already healthy")
+        else:
+            logger.info("Starting vLLM server on GPU 0...")
+            if not self._start_vllm():
+                return False
+
+        if trainer_ok:
+            logger.info("Trainer server already healthy")
+        else:
+            logger.info("Starting trainer server on GPU 1...")
+            if not self._start_trainer():
+                return False
+
+        return True
+
+    def _start_vllm(self) -> bool:
         cmd = (
-            f"nohup vllm serve {self.model_path}"
-            f" --tensor-parallel-size {self.tp}"
-            f" --max-model-len {self.max_model_len}"
-            f" --dtype {self.dtype}"
-            f" --port {self.serve_port}"
-            f" > /root/vllm.log 2>&1 < /dev/null &"
+            f"CUDA_VISIBLE_DEVICES=0 "
+            f"VLLM_ALLOW_RUNTIME_LORA_UPDATING=True "
+            f"vllm serve {self.vllm_model_path} "
+            f"--served-model-name {self.served_model_name} "
+            f"--max-model-len {self.max_model_len} "
+            f"--enable-lora --max-lora-rank 16 "
+            f"--port {self.vllm_port}"
         )
-        self._ssh(cmd, fire_and_forget=True)
-        logger.info("PhaseManager: waiting for vLLM to become ready (up to 15 min)...")
-        if self._wait_ready("/v1/models", timeout=900):
-            self.current_phase = "vllm"
-            logger.info("PhaseManager: vLLM is ready.")
+        self._ssh_detached(cmd, self.VLLM_PID_FILE, "/root/vllm.log")
+        logger.info(f"Waiting for vLLM (up to {self.startup_timeout}s)...")
+        if self._wait_healthy(self.vllm_health_url, "/v1/models", self.startup_timeout):
+            logger.info(f"vLLM is ready (serving {self.vllm_model_path} as '{self.served_model_name}').")
             return True
-        logger.error("PhaseManager: vLLM failed to start. Check /root/vllm.log on remote.")
-        self.current_phase = None
+        logger.error("vLLM failed to start. Check /root/vllm.log on remote.")
         return False
 
-    def switch_to_training(self):
-        logger.info("PhaseManager: switching to training server...")
-        if not self._kill_gpu_processes():
-            logger.error("PhaseManager: cannot start training server — GPUs still occupied.")
-            return False
+    def _start_trainer(self) -> bool:
+        resume_arg = ""
+        if self.resume_adapter:
+            resume_arg = f" --resume_adapter {self.resume_adapter}"
         cmd = (
-            f"nohup python3 {self.local_server_path}"
-            f" --model_path {self.model_path}"
-            f" --port {self.serve_port}"
-            f" --checkpoint_dir /workspace/checkpoints"
-            f" > /workspace/train.log 2>&1 < /dev/null &"
+            f"CUDA_VISIBLE_DEVICES=1 "
+            f"python3 {self.local_server_path} "
+            f"--model_path {self.trainer_model_path} "
+            f"--port {self.trainer_port} "
+            f"--checkpoint_dir /workspace/checkpoints"
+            f"{resume_arg}"
         )
-        self._ssh(cmd)
-        logger.info("PhaseManager: waiting for training server (up to 5 min)...")
-        if self._wait_ready("/health", timeout=300):
-            self.current_phase = "training"
-            logger.info("PhaseManager: training server is ready.")
+        self._ssh_detached(cmd, self.TRAINER_PID_FILE, "/workspace/train.log")
+        logger.info(f"Waiting for trainer (up to {self.startup_timeout}s)...")
+        if self._wait_healthy(self.trainer_health_url, "/health", self.startup_timeout):
+            logger.info(f"Trainer server is ready (model: {self.trainer_model_path}).")
             return True
-        logger.error("PhaseManager: training server failed. Check /workspace/train.log on remote.")
-        self.current_phase = None
+        logger.error("Trainer failed to start. Check /workspace/train.log on remote.")
         return False
 
-    def pull_checkpoints(self, local_dir="./checkpoints_vastai"):
-        os.makedirs(local_dir, exist_ok=True)
+    def check_health(self, retries: int = 3, delay: int = 10) -> bool:
+        """Mid-run health check with retries. Returns True if both healthy."""
+        for attempt in range(retries):
+            vllm_ok = self._is_healthy(self.vllm_health_url, "/v1/models")
+            trainer_ok = self._is_healthy(self.trainer_health_url, "/health")
+            if vllm_ok and trainer_ok:
+                return True
+            logger.warning(
+                f"Health check attempt {attempt+1}/{retries}: "
+                f"vLLM={'ok' if vllm_ok else 'FAIL'}, "
+                f"trainer={'ok' if trainer_ok else 'FAIL'}"
+            )
+            if attempt < retries - 1:
+                time.sleep(delay)
+        return False
+
+    def stop(self):
+        """Kill only the recorded PIDs. Called explicitly, never by the loop."""
+        for pid_file, name in [
+            (self.VLLM_PID_FILE, "vLLM"),
+            (self.TRAINER_PID_FILE, "trainer"),
+        ]:
+            result = self._ssh(f"cat {pid_file} 2>/dev/null", timeout=10)
+            if result and result.stdout.strip():
+                pid = result.stdout.strip()
+                self._ssh(f"kill -9 {pid} 2>/dev/null; rm -f {pid_file}", timeout=10)
+                logger.info(f"Stopped {name} (PID {pid})")
+            else:
+                logger.info(f"No PID file for {name}, skipping")
+
+    _STEP_NAME_RE = re.compile(r"^step_\d+_[A-Za-z0-9_\-]+$")
+
+    def _pull_one(self, name: str, local_dir: str, prune_remote: Optional[str]) -> bool:
+        """Copy one adapter directory to the laptop; on success optionally delete a
+        superseded step directory (and its vLLM-patched copy) on the remote."""
+        dest = os.path.join(local_dir, "checkpoints")
+        os.makedirs(dest, exist_ok=True)
         scp_cmd = [
-            "scp", "-r",
+            "scp", "-r", "-q",
             "-P", str(self.ssh_port),
             "-o", "StrictHostKeyChecking=no",
             "-o", "ConnectTimeout=10",
-            f"root@{self.ssh_host}:/workspace/checkpoints/",
-            local_dir,
+            "-o", "ServerAliveInterval=30",
+            f"root@{self.ssh_host}:/workspace/checkpoints/{name}",
+            dest,
         ]
-        logger.info(f"PhaseManager: pulling checkpoints to {local_dir}...")
+        t0 = time.time()
         try:
-            result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode == 0:
-                logger.info(f"PhaseManager: checkpoints pulled to {local_dir}")
-                return True
-            else:
-                logger.warning(f"PhaseManager: scp failed: {result.stderr.strip()}")
-                return False
+            result = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=1800)
         except Exception as e:
-            logger.warning(f"PhaseManager: checkpoint pull failed: {e}")
+            logger.warning(f"Checkpoint pull FAILED for {name}: {e}")
+            return False
+        if result.returncode != 0:
+            logger.warning(f"Checkpoint pull FAILED for {name}: {result.stderr.strip()[:300]}")
+            return False
+        logger.info(f"Checkpoint pulled: {name} -> {dest} ({time.time() - t0:.0f}s)")
+        self._prune_local_adapters(dest, name)
+
+        if prune_remote and self._STEP_NAME_RE.match(prune_remote) and prune_remote != name:
+            r = self._ssh(
+                f"rm -rf /workspace/checkpoints/{prune_remote} /workspace/checkpoints/{prune_remote}_vllm",
+                timeout=30,
+            )
+            if r is not None and r.returncode == 0:
+                logger.info(f"Pruned superseded remote checkpoint: {prune_remote}")
+        return True
+
+    def _prune_local_adapters(self, dest: str, newest: str):
+        """After ``newest`` has been pulled, delete the adapter this run pulled before
+        it unless its step number is a multiple of ``keep_local_every``. Adapters from
+        earlier runs are never touched."""
+        previous = self._pulled_this_run[-1] if self._pulled_this_run else None
+        self._pulled_this_run.append(newest)
+        if not previous or previous == newest or self.keep_local_every <= 0:
+            return
+        m = re.match(r"^step_(\d+)_", previous)
+        if not m or not self._STEP_NAME_RE.match(previous):
+            return
+        if int(m.group(1)) % self.keep_local_every == 0:
+            return
+        target = os.path.join(dest, previous)
+        if os.path.isdir(target) and os.path.dirname(os.path.abspath(target)) == os.path.abspath(dest):
+            import shutil
+            shutil.rmtree(target, ignore_errors=True)
+            logger.info(f"Removed local adapter {previous} (keeping every "
+                        f"{self.keep_local_every}th step and the newest)")
+
+    def pull_checkpoint_async(self, name: str, local_dir: str = "./checkpoints_vastai",
+                              prune_remote: Optional[str] = None):
+        """Queue a background copy of one adapter so the training loop does not wait.
+        Pulls run one at a time, in order."""
+        if not self._STEP_NAME_RE.match(name):
+            logger.warning(f"Not pulling checkpoint with unexpected name: {name}")
+            return
+        if getattr(self, "_pull_pool", None) is None:
+            self._pull_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-pull")
+            self._pull_futures = []
+        logger.info(f"Queued background checkpoint pull: {name}")
+        self._pull_futures.append(self._pull_pool.submit(self._pull_one, name, local_dir, prune_remote))
+
+    def wait_for_pulls(self):
+        """Block until queued checkpoint pulls finish (call at the end of a run)."""
+        futures = getattr(self, "_pull_futures", [])
+        pending = [f for f in futures if not f.done()]
+        if pending:
+            logger.info(f"Waiting for {len(pending)} checkpoint pull(s) to finish...")
+        ok = sum(1 for f in futures if f.result())
+        if futures:
+            logger.info(f"Checkpoint pulls finished: {ok}/{len(futures)} succeeded")
+        if getattr(self, "_pull_pool", None) is not None:
+            self._pull_pool.shutdown(wait=True)
+            self._pull_pool = None
+
+    # -- Adapter management --
+
+    def load_adapter_into_vllm(self, adapter_name: str, adapter_path: str) -> bool:
+        """POST /v1/load_lora_adapter to load adapter into vLLM.
+
+        If vLLM already holds an adapter with this name (left over from an earlier
+        run on the same server), unload it and load the new weights instead of
+        failing, so a stale adapter can never be served under a new step's name."""
+        url = f"{self.vllm_health_url}/v1/load_lora_adapter"
+        payload = {"lora_name": adapter_name, "lora_path": adapter_path}
+        try:
+            resp = requests.post(url, json=payload, timeout=60)
+            if resp.status_code == 400 and "already been loaded" in resp.text:
+                logger.warning(
+                    f"vLLM already has an adapter named '{adapter_name}' (stale, from an "
+                    f"earlier run); unloading it and loading the new one."
+                )
+                if not self.unload_adapter_from_vllm(adapter_name):
+                    return False
+                resp = requests.post(url, json=payload, timeout=60)
+            if resp.status_code == 200:
+                logger.info(f"Loaded adapter '{adapter_name}' into vLLM from {adapter_path}")
+                return True
+            logger.error(f"Failed to load adapter into vLLM: {resp.status_code} {resp.text[:200]}")
+            return False
+        except Exception as e:
+            logger.error(f"Failed to load adapter into vLLM: {e}")
             return False
 
+    def unload_stale_adapters(self) -> int:
+        """Unload every LoRA adapter vLLM currently holds. Called once at run start so
+        adapters from earlier runs cannot be served by mistake."""
+        try:
+            data = requests.get(f"{self.vllm_health_url}/v1/models", timeout=15).json().get("data", [])
+        except Exception as e:
+            logger.warning(f"Could not list vLLM models to clear stale adapters: {e}")
+            return 0
+        stale = [m.get("id") for m in data
+                 if m.get("id") and m.get("id") != self.served_model_name and m.get("parent")]
+        for name in stale:
+            self.unload_adapter_from_vllm(name)
+        if stale:
+            logger.info(f"Cleared {len(stale)} stale adapter(s) from vLLM: {stale}")
+        return len(stale)
+
+    def unload_adapter_from_vllm(self, adapter_name: str) -> bool:
+        """POST /v1/unload_lora_adapter to remove adapter from vLLM."""
+        try:
+            url = f"{self.vllm_health_url}/v1/unload_lora_adapter"
+            resp = requests.post(url, json={"lora_name": adapter_name}, timeout=30)
+            if resp.status_code == 200:
+                logger.info(f"Unloaded adapter '{adapter_name}' from vLLM")
+                return True
+            else:
+                logger.warning(f"Unload adapter returned {resp.status_code}: {resp.text[:200]}")
+                return False
+        except Exception as e:
+            logger.warning(f"Failed to unload adapter: {e}")
+            return False
+
+    def verify_adapter_active(self, adapter_name: str) -> bool:
+        """Send a fixed prompt to both the base model and the adapter at temperature 0
+        with logprobs. Fail if the outputs are identical (adapter not applied)."""
+        test_messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "What is 2+2?"},
+        ]
+        url = f"{self.vllm_health_url}/v1/chat/completions"
+
+        try:
+            base_resp = requests.post(url, json={
+                "model": self.served_model_name,
+                "messages": test_messages,
+                "temperature": 0, "max_tokens": 20,
+                "logprobs": True, "top_logprobs": 1,
+            }, timeout=30).json()
+
+            adapter_resp = requests.post(url, json={
+                "model": adapter_name,
+                "messages": test_messages,
+                "temperature": 0, "max_tokens": 20,
+                "logprobs": True, "top_logprobs": 1,
+            }, timeout=30).json()
+
+            base_text = base_resp["choices"][0]["message"]["content"]
+            adapter_text = adapter_resp["choices"][0]["message"]["content"]
+
+            # Compare logprobs if available
+            base_lps = base_resp["choices"][0].get("logprobs", {}).get("content", [])
+            adapter_lps = adapter_resp["choices"][0].get("logprobs", {}).get("content", [])
+
+            if base_lps and adapter_lps:
+                base_sum = sum(t["logprob"] for t in base_lps[:5] if t.get("logprob") is not None)
+                adapter_sum = sum(t["logprob"] for t in adapter_lps[:5] if t.get("logprob") is not None)
+                diff = abs(base_sum - adapter_sum)
+                logger.info(
+                    f"Adapter verification: base_lp_sum={base_sum:.4f}, "
+                    f"adapter_lp_sum={adapter_sum:.4f}, diff={diff:.4f}"
+                )
+                if diff < 1e-6:
+                    logger.error("ADAPTER VERIFICATION FAILED: logprobs identical to base model!")
+                    return False
+            elif base_text == adapter_text:
+                logger.warning("Adapter outputs match base (no logprobs to compare)")
+                return False
+
+            logger.info("Adapter verification passed: outputs differ from base model")
+            return True
+        except Exception as e:
+            logger.error(f"Adapter verification failed: {e}")
+            return False
+
+
+# ---------------------------------------------------------------------------
+# Evaluation (unchanged)
+# ---------------------------------------------------------------------------
 
 def _compare_pandas_table(pred: pd.DataFrame, gold: pd.DataFrame, condition_cols=None, ignore_order: bool = False) -> int:
     tolerance = 1e-2
@@ -282,14 +608,9 @@ def _compare_pandas_table(pred: pd.DataFrame, gold: pd.DataFrame, condition_cols
 
 
 def evaluate_rollout(instance_id: str, rollout_mnt_dir: str, gold_dir: str) -> Dict[str, Any]:
-    """
-    Compares the predicted result.csv from a rollout against gold CSV(s).
-    exec_acc = 1 if every gold column vector is matched in the prediction, else 0.
-    """
     eval_standard_path = os.path.join(gold_dir, "spider2lite_eval.jsonl")
     gold_exec_dir = os.path.join(gold_dir, "exec_result")
 
-    # Load eval standard for this instance
     eval_standard = {}
     if os.path.exists(eval_standard_path):
         with open(eval_standard_path, "r", encoding="utf-8") as f:
@@ -302,7 +623,6 @@ def evaluate_rollout(instance_id: str, rollout_mnt_dir: str, gold_dir: str) -> D
     condition_cols = eval_standard.get("condition_cols")
     ignore_order = eval_standard.get("ignore_order", False)
 
-    # Find predicted result CSV
     pred_csv = os.path.join(rollout_mnt_dir, "result.csv")
     if not os.path.exists(pred_csv):
         logger.warning(f"Eval [{instance_id}]: No result.csv found in {rollout_mnt_dir}")
@@ -314,7 +634,6 @@ def evaluate_rollout(instance_id: str, rollout_mnt_dir: str, gold_dir: str) -> D
         logger.warning(f"Eval [{instance_id}]: Failed to read result.csv: {e}")
         return {"success": False, "exec_acc": 0.0, "partial_acc": 0.0, "error": str(e)}
 
-    # Find gold CSV(s): {instance_id}.csv or {instance_id}_a.csv, _b.csv, ...
     single_gold = os.path.join(gold_exec_dir, f"{instance_id}.csv")
     if os.path.exists(single_gold):
         gold_paths = [single_gold]
@@ -332,7 +651,6 @@ def evaluate_rollout(instance_id: str, rollout_mnt_dir: str, gold_dir: str) -> D
             gold_df = pd.read_csv(gold_paths[0])
             score = _compare_pandas_table(pred_df, gold_df, condition_cols, ignore_order)
         else:
-            # Multiple gold variants — match against any one
             gold_dfs = [pd.read_csv(p) for p in gold_paths]
             multi_cond = condition_cols
             if multi_cond in (None, [], [[]], [None]):
@@ -350,11 +668,7 @@ def evaluate_rollout(instance_id: str, rollout_mnt_dir: str, gold_dir: str) -> D
         return {"success": False, "exec_acc": 0.0, "partial_acc": 0.0, "error": str(e)}
 
     logger.info(f"Eval [{instance_id}]: exec_acc={score}")
-    return {
-        "success": score == 1,
-        "exec_acc": float(score),
-        "partial_acc": 0.0,
-    }
+    return {"success": score == 1, "exec_acc": float(score), "partial_acc": 0.0}
 
 
 def load_task_configs(dataset_path: str) -> List[Dict[str, Any]]:
@@ -367,6 +681,10 @@ def load_task_configs(dataset_path: str) -> List[Dict[str, Any]]:
                     tasks.append(json.loads(line))
     return tasks
 
+
+# ---------------------------------------------------------------------------
+# Single rollout
+# ---------------------------------------------------------------------------
 
 def _run_single_rollout(
     k: int,
@@ -382,18 +700,16 @@ def _run_single_rollout(
     initial_memory_store: Optional[str],
     memory_store_file: str,
     gold_dir: str,
+    distractors: Optional[List[Dict[str, Any]]] = None,
     progress_callback=None,
+    temperature: float = 0.9,
 ) -> Dict[str, Any]:
-    """Run one complete 3-stage AgeMem rollout. Thread-safe: each rollout gets
-    its own agent, env, Docker container, and pipeline instance."""
+    """Run one complete 3-stage AgeMem rollout. Thread-safe."""
     logger.info(f"--- Rollout {k+1}/{num_rollouts_K} for Task {instance_id} ---")
 
     env_config = {
         "image_name": "spider_agent-image",
-        "init_args": {
-            "name": f"{instance_id}_r{k}",
-            "work_dir": "/workspace",
-        }
+        "init_args": {"name": f"{instance_id}_r{k}", "work_dir": "/workspace"}
     }
 
     rollout_task = copy.deepcopy(task)
@@ -419,7 +735,7 @@ def _run_single_rollout(
         mnt_dir=rollout_mnt_dir
     )
 
-    agent = AgeMemAgent(model=model, max_tokens=16384, temperature=0.7)
+    agent = AgeMemAgent(model=model, max_tokens=16384, temperature=temperature)
 
     has_loaded_memories = False
     if initial_memory_store and os.path.exists(initial_memory_store):
@@ -430,6 +746,10 @@ def _run_single_rollout(
         loaded_cnt = agent.memory_store.load_memories_from_file(memory_store_file)
         if loaded_cnt > 0:
             has_loaded_memories = True
+
+    # Snapshot of the store this rollout starts from, so the reward can score only
+    # the memories the rollout itself adds or maintains.
+    initial_memory_snapshot = agent.memory_store.get_all_memories() if has_loaded_memories else []
 
     def _on_progress(stage, step, total):
         if progress_callback:
@@ -445,12 +765,24 @@ def _run_single_rollout(
         on_progress=_on_progress,
     )
 
-    unified_trajectory = pipeline.run_unified_pipeline(
-        rollout_task,
-        preserve_initial_memory=has_loaded_memories
-    )
+    try:
+        unified_trajectory = pipeline.run_unified_pipeline(
+            rollout_task,
+            preserve_initial_memory=has_loaded_memories,
+            distractors=distractors,
+        )
 
-    env.close()
+        unified_trajectory["initial_memory_store"] = initial_memory_snapshot
+        # Gold SQL is attached only after the rollout has finished; the agent never sees it.
+        gold_sql_path = os.path.join(gold_dir, "sql", f"{instance_id}.sql") if gold_dir else None
+        if gold_sql_path and os.path.exists(gold_sql_path):
+            with open(gold_sql_path, "r", encoding="utf-8") as f:
+                unified_trajectory["gold_sql"] = f.read()
+        else:
+            unified_trajectory["gold_sql"] = None
+    finally:
+        # Always remove the rollout's container, even if the agent raised
+        env.close()
 
     eval_result = evaluate_rollout(instance_id, rollout_mnt_dir, gold_dir)
     logger.info(f"Rollout {k} eval: exec_acc={eval_result['exec_acc']}, error={eval_result.get('error', 'none')}")
@@ -471,6 +803,10 @@ def _run_single_rollout(
     }
 
 
+# ---------------------------------------------------------------------------
+# Main training loop
+# ---------------------------------------------------------------------------
+
 def run_grpo_training_loop(
     tasks: List[Dict[str, Any]],
     source_data_dir: str,
@@ -483,57 +819,69 @@ def run_grpo_training_loop(
     resume: bool = False,
     initial_memory_store: Optional[str] = None,
     gold_dir: Optional[str] = None,
-    beta: float = 0.04,
+    beta: float = 0.1,
     train: bool = False,
-    learning_rate: float = 1e-6,
-    clip_eps: float = 0.2,
+    learning_rate: float = 1e-5,
+    clip_eps: float = 0.0,
     gradient_accumulation_steps: int = 16,
-    max_seq_len: int = 4096,
-    save_checkpoint_every: int = 1,
+    max_seq_len: int = 32768,
+    save_checkpoint_every: int = 5,
     parallel_rollouts: int = 1,
-    phase_manager: Optional[PhaseManager] = None,
+    temperature: float = 0.9,
+    server_manager: Optional[ServerManager] = None,
+    sigma_floor: float = 0.1,
+    max_train_steps: int = 20,
+    base_model_name: str = "",
 ):
-    # Default to full stage step capacity (30 rounds per stage) if not specified
     s1_steps = max_stage1_steps if max_stage1_steps is not None else 30
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
     s3_steps = max_stage3_steps if max_stage3_steps is not None else 30
 
-    logger.info(f"Stage step budgets: Stage 1 = {s1_steps}, Stage 2 = {s2_steps}, Stage 3 = {s3_steps}")
+    logger.info(f"Stage step budgets: S1={s1_steps}, S2={s2_steps}, S3={s3_steps}")
+    logger.info(f"Rollouts per task: K={num_rollouts_K}, temperature={temperature}")
     logger.info(f"Training output directory: {output_dir}")
     if initial_memory_store:
-        logger.info(f"Initial Memory Store snapshot provided: {initial_memory_store}")
+        logger.info(f"Initial Memory Store: {initial_memory_store}")
 
     os.makedirs(output_dir, exist_ok=True)
-    grpo_engine = StepwiseGRPO(beta=beta)
+    grpo_engine = StepwiseGRPO(beta=beta, clip_eps=clip_eps, sigma_floor=sigma_floor)
 
     training_client = None
     if train:
         training_client = GRPOTrainingClient()
-        logger.info(f"GRPO weight training ENABLED: lr={learning_rate}, beta={beta}, "
-                     f"clip_eps={clip_eps}, grad_accum={gradient_accumulation_steps}")
+        logger.info(f"GRPO training ENABLED: lr={learning_rate}, beta={beta}, "
+                     f"clip_eps={clip_eps}, sigma_floor={sigma_floor}")
 
     checkpoint_file = os.path.join(output_dir, "checkpoint_latest.json")
     memory_store_file = os.path.join(output_dir, "agemem_store_latest.json")
     final_model_policy_file = os.path.join(output_dir, "final_trained_model_policy.json")
 
     start_task_idx = 0
-    training_stats = {
-        "completed_tasks": [],
-        "task_rewards": {},
-        "global_step": 0
-    }
+    training_stats = {"completed_tasks": [], "task_rewards": {}, "global_step": 0}
     batch_data = []
 
-    # Resume from existing checkpoint if requested and available
     if resume and os.path.exists(checkpoint_file):
         try:
             with open(checkpoint_file, "r", encoding="utf-8") as f:
                 saved_ckpt = json.load(f)
                 start_task_idx = saved_ckpt.get("last_task_index", 0) + 1
                 training_stats = saved_ckpt.get("training_stats", training_stats)
-            logger.info(f"Resuming training from task index {start_task_idx} using checkpoint: {checkpoint_file}")
+            logger.info(f"Resuming from task index {start_task_idx}")
         except Exception as e:
-            logger.warning(f"Could not load checkpoint ({e}), starting training from task 0.")
+            logger.warning(f"Could not load checkpoint ({e}), starting from task 0.")
+
+    # Ensure both servers are healthy before starting
+    if server_manager:
+        if not server_manager.ensure_servers():
+            logger.error("Failed to start servers. Aborting.")
+            return
+        server_manager.unload_stale_adapters()
+
+    # Track current vLLM model name (base or adapter)
+    current_vllm_model = f"vllm/{base_model_name}" if server_manager else model
+    previous_adapter_name = None
+    consecutive_handoff_failures = 0
+    distractor_gen = DistractorGenerator()
 
     task_bar = tqdm(range(start_task_idx, len(tasks)), desc="Tasks", unit="task",
                     position=0, leave=True, dynamic_ncols=True)
@@ -544,9 +892,21 @@ def run_grpo_training_loop(
         task = tasks[task_idx]
         instance_id = task.get("instance_id", f"task_{task_idx}")
         task_bar.set_postfix_str(instance_id)
-        logger.info(f"\n=======================================================")
-        logger.info(f"Processing Task [{task_idx+1}/{len(tasks)}] ID [{instance_id}]: {task.get('question', '')[:60]}...")
-        logger.info(f"=======================================================")
+        logger.info(f"\n{'='*60}")
+        logger.info(f"Task [{task_idx+1}/{len(tasks)}] ID [{instance_id}]: {task.get('question', '')[:60]}...")
+        logger.info(f"{'='*60}")
+
+        # Mid-run health check
+        if server_manager and not server_manager.check_health():
+            logger.error(f"Servers unhealthy at task {instance_id}. Stopping run.")
+            break
+
+        # Generate distractors once for this task, shared across all K rollouts
+        task_distractors = distractor_gen.generate_distractors(
+            target_query=task.get("question", ""),
+            num_distractors=4,
+            topic=task.get("type", "general"),
+        )
 
         group_trajectories = [None] * num_rollouts_K
         eval_results = [None] * num_rollouts_K
@@ -554,30 +914,21 @@ def run_grpo_training_loop(
         new_log_probs = [None] * num_rollouts_K
         all_accumulated_memories = []
 
-        # Phase switch: ensure vLLM is running for rollouts
-        if phase_manager:
-            if not phase_manager.ensure_vllm():
-                logger.error(f"Failed to start vLLM for task {instance_id}, skipping...")
-                continue
-
         progress_lock = threading.Lock()
         def _progress_callback(k_idx, stage, step, total):
             with progress_lock:
                 detail_bar.set_description_str(f"R{k_idx+1}/{num_rollouts_K} | {stage} {step+1}/{total}")
 
         max_workers = min(parallel_rollouts, num_rollouts_K)
-        if max_workers > 1:
-            logger.info(f"Running {num_rollouts_K} rollouts with {max_workers} parallel workers")
-
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
                 executor.submit(
                     _run_single_rollout,
                     k, num_rollouts_K, task, instance_id,
-                    source_data_dir, output_dir, model,
+                    source_data_dir, output_dir, current_vllm_model,
                     s1_steps, s2_steps, s3_steps,
                     initial_memory_store, memory_store_file, gold_dir,
-                    _progress_callback,
+                    task_distractors, _progress_callback, temperature,
                 ): k
                 for k in range(num_rollouts_K)
             }
@@ -604,12 +955,9 @@ def run_grpo_training_loop(
                     old_log_probs[k_idx] = [-0.5]
                     new_log_probs[k_idx] = [-0.5]
 
-        # Calculate Group Relative Advantages and Broadcast A_t = A_T
-        processed_group = grpo_engine.compute_group_advantages(group_trajectories, eval_results)
+        # Compute Group Relative Advantages
+        processed_group, group_skipped = grpo_engine.compute_group_advantages(group_trajectories, eval_results)
 
-        # Accumulate for batch-level J(θ) computation
-        # ref_log_probs = old_log_probs (initial policy); when weight updates are
-        # implemented, ref stays fixed while new_log_probs diverges after each update.
         batch_data.append({
             "instance_id": instance_id,
             "processed_group": processed_group,
@@ -620,21 +968,16 @@ def run_grpo_training_loop(
 
         task_rewards = [r_k for r_k, _, _ in processed_group]
         task_advantages = [A_T for _, A_T, _ in processed_group]
-        logger.info(f"Task [{instance_id}] rewards={[f'{r:.4f}' for r in task_rewards]}, advantages={[f'{a:.4f}' for a in task_advantages]}")
+        logger.info(f"Task [{instance_id}] rewards={[f'{r:.4f}' for r in task_rewards]}, "
+                     f"advantages={[f'{a:.4f}' for a in task_advantages]}, skipped={group_skipped}")
 
         # === GRPO Weight Training Phase ===
         train_result = None
-        skip_training = False
-        if training_client is not None:
-            # Phase switch: kill vLLM, start local_server.py for training
-            if phase_manager:
-                if not phase_manager.switch_to_training():
-                    logger.error(f"Failed to start training server for {instance_id}, skipping training this task...")
-                    skip_training = True
+        if training_client is not None and not group_skipped:
             experience_buffer = []
             _bash_skip = re.compile(r'^Bash\(code=["\'](?:ls|cat|head|tail|grep|wc|echo|pwd|cd|find|file|du|df)\b', re.IGNORECASE)
             skipped_steps = 0
-            for r_k, A_T, annotated_steps in processed_group:
+            for rollout_idx, (r_k, A_T, annotated_steps) in enumerate(processed_group):
                 for step in annotated_steps:
                     action_str = step.get("action", "")
                     if _bash_skip.search(action_str):
@@ -648,17 +991,34 @@ def run_grpo_training_loop(
                             "response": resp,
                             "advantage": A_T,
                             "old_logprob": step.get("logprob", 0.0),
+                            "rollout": rollout_idx,
+                            "stage": step.get("stage"),
+                            "step_idx": step.get("step_idx"),
+                            "action": action_str,
                         })
             if skipped_steps:
-                logger.info(f"Filtered out {skipped_steps} exploratory Bash steps from training")
+                logger.info(f"Filtered out {skipped_steps} exploratory Bash steps")
 
-            if experience_buffer and not skip_training:
+            total_candidates = len(experience_buffer)
+            experience_buffer = select_training_steps(
+                experience_buffer, max_train_steps, seed=instance_id,
+            )
+            if len(experience_buffer) < total_candidates:
+                counts = {}
+                for e in experience_buffer:
+                    counts[e.get("select_class", "?")] = counts.get(e.get("select_class", "?"), 0) + 1
+                logger.info(
+                    f"Selected {len(experience_buffer)}/{total_candidates} steps for training "
+                    f"(cap={max_train_steps}; final={counts.get('final', 0)}, "
+                    f"memory={counts.get('memory', 0)}, other={counts.get('other', 0)})"
+                )
+
+            if experience_buffer:
                 exp_path = os.path.join(output_dir, f"{instance_id}_experience_buffer.json")
                 with open(exp_path, "w", encoding="utf-8") as f:
                     json.dump(experience_buffer, f)
-                logger.info(f"Saved experience buffer ({len(experience_buffer)} steps) to {exp_path}")
 
-                logger.info(f"Sending {len(experience_buffer)} experience steps to server for GRPO update...")
+                logger.info(f"Sending {len(experience_buffer)} steps for GRPO update...")
                 try:
                     train_result = training_client.train(
                         experience_buffer=experience_buffer,
@@ -667,34 +1027,83 @@ def run_grpo_training_loop(
                         learning_rate=learning_rate,
                         gradient_accumulation_steps=gradient_accumulation_steps,
                         max_seq_len=max_seq_len,
+                        checkpoint_every=save_checkpoint_every,
                     )
                     if train_result.get("error"):
-                        logger.error(f"GRPO update returned error: {train_result['error']} — {train_result.get('message', '')}")
+                        logger.error(f"GRPO update error: {train_result['error']}")
                     else:
-                        logger.info(f"GRPO update result: loss={train_result.get('loss', 'N/A')}, "
+                        logger.info(f"GRPO update: loss={train_result.get('loss', 'N/A')}, "
                                     f"kl={train_result.get('mean_kl', 'N/A')}, "
-                                    f"ratio={train_result.get('mean_ratio', 'N/A')}")
+                                    f"mean_rho={train_result.get('mean_ratio', 'N/A')}, "
+                                    f"max_rho={train_result.get('max_ratio', 'N/A')}, "
+                                    f"vllm_gap={train_result.get('vllm_logprob_gap_mean', 'N/A')}")
                 except Exception as e:
                     logger.error(f"GRPO training request failed: {e}")
                     train_result = {"error": str(e)}
 
                 train_succeeded = train_result and not train_result.get("error")
-                if train_succeeded:
+                if train_succeeded and server_manager:
                     step_name = f"step_{training_stats['global_step'] + 1}_{instance_id}"
+                    handoff_ok = False
+                    failed_adapter_to_unload = None
+                    superseded_adapter = None
+
                     try:
-                        training_client.save_checkpoint(name=step_name)
+                        # 1. Save checkpoint + patch for vLLM in one call
+                        save_result = training_client.save_checkpoint(
+                            name=step_name, patch_for_vllm=True,
+                        )
                         training_client.save_checkpoint(name="latest")
-                        logger.info(f"Server LoRA checkpoint saved: {step_name} + latest")
+                        remote_patched_path = save_result["patched_path"]
+                        logger.info(
+                            f"Trainer checkpoint saved + patched: {step_name} "
+                            f"({save_result.get('keys_renamed', '?')} keys renamed)"
+                        )
+
+                        # 2. Load patched adapter into vLLM
+                        if not server_manager.load_adapter_into_vllm(step_name, remote_patched_path):
+                            raise RuntimeError("load_adapter_into_vllm returned False")
+                        failed_adapter_to_unload = step_name
+
+                        # 3. Verify adapter is active (every adapter, including the first)
+                        if not server_manager.verify_adapter_active(step_name):
+                            raise RuntimeError("Adapter verification failed: logprobs identical to base")
+
+                        # All steps passed — commit the hand-off
+                        failed_adapter_to_unload = None
+                        if previous_adapter_name:
+                            server_manager.unload_adapter_from_vllm(previous_adapter_name)
+                            superseded_adapter = previous_adapter_name
+                        current_vllm_model = f"vllm/{step_name}"
+                        previous_adapter_name = step_name
+                        consecutive_handoff_failures = 0
+                        handoff_ok = True
+                        logger.info(f"Future rollouts will use model: {current_vllm_model}")
+
                     except Exception as e:
-                        logger.warning(f"Failed to save server checkpoint: {e}")
-                    if phase_manager:
-                        phase_manager.pull_checkpoints()
+                        consecutive_handoff_failures += 1
+                        logger.error(
+                            f"Adapter hand-off FAILED (attempt {consecutive_handoff_failures}/2): {e}. "
+                            f"Keeping previous adapter: {previous_adapter_name or 'base model'}"
+                        )
+                        if failed_adapter_to_unload:
+                            server_manager.unload_adapter_from_vllm(failed_adapter_to_unload)
+
+                        if consecutive_handoff_failures >= 2:
+                            logger.error("2 consecutive hand-off failures — aborting after save.")
+
+                    # Copy the new adapter to the laptop in the background (does not block
+                    # the next task). The superseded remote copy is pruned only after this
+                    # pull succeeds and only if the hand-off succeeded.
+                    server_manager.pull_checkpoint_async(
+                        step_name, prune_remote=superseded_adapter if handoff_ok else None,
+                    )
             else:
-                logger.warning(f"No training experience extracted for task {instance_id}")
+                logger.warning(f"No training experience for task {instance_id}")
 
         detail_bar.set_description_str(f"R{num_rollouts_K}/{num_rollouts_K} | done")
 
-        # Save trajectory results to disk inside current run output directory
+        # Save trajectory results
         out_path = os.path.join(output_dir, f"{instance_id}_agemem_grpo.json")
         summary_log = {
             "instance_id": instance_id,
@@ -703,27 +1112,27 @@ def run_grpo_training_loop(
             "rollout_rewards": task_rewards,
             "rollout_advantages": task_advantages,
             "eval_results": eval_results,
+            "reward_breakdowns": getattr(grpo_engine, "last_breakdowns", None),
             "group_trajectories": group_trajectories,
             "train_result": train_result,
+            "model_used": current_vllm_model,
         }
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(summary_log, f, indent=2)
 
-        # Update training statistics
         training_stats["completed_tasks"].append(instance_id)
         training_stats["task_rewards"][instance_id] = task_rewards
         training_stats["global_step"] += 1
 
-        # Save checkpoint_latest.json inside current run output directory
         checkpoint_data = {
             "last_task_index": task_idx,
             "last_instance_id": instance_id,
-            "training_stats": training_stats
+            "training_stats": training_stats,
+            "current_adapter": previous_adapter_name,
         }
         with open(checkpoint_file, "w", encoding="utf-8") as f:
             json.dump(checkpoint_data, f, indent=2)
 
-        # Save accumulated Long-Term Memory snapshot inside current run output directory
         if all_accumulated_memories:
             unique_mems = {}
             for m in all_accumulated_memories:
@@ -731,22 +1140,25 @@ def run_grpo_training_loop(
             with open(memory_store_file, "w", encoding="utf-8") as f:
                 json.dump(list(unique_mems.values()), f, indent=2)
 
-        logger.info(f"Saved trajectory: {out_path}")
-        logger.info(f"Updated Checkpoint: {checkpoint_file} (Task {task_idx+1}/{len(tasks)})")
+        logger.info(f"Saved: {out_path}")
+
+        if consecutive_handoff_failures >= 2:
+            logger.error("Aborting training run after saving trajectory and checkpoint.")
+            break
 
     detail_bar.close()
     task_bar.close()
 
-    # Compute batch-level objective J(θ) across all tasks
-    J_theta, batch_stats = grpo_engine.compute_batch_objective(batch_data)
-    logger.info(f"\nBatch Objective J(θ) = {J_theta:.6f}, |E| = {batch_stats['E']}, mean D_KL = {batch_stats['mean_kl']:.6f}")
+    if server_manager:
+        server_manager.wait_for_pulls()
 
-    # Save batch objective stats
+    J_theta, batch_stats = grpo_engine.compute_batch_objective(batch_data)
+    logger.info(f"\nBatch Objective J(theta) = {J_theta:.6f}, |E| = {batch_stats['E']}")
+
     batch_obj_file = os.path.join(output_dir, "batch_objective.json")
     with open(batch_obj_file, "w", encoding="utf-8") as f:
         json.dump(batch_stats, f, indent=2)
 
-    # Save final trained model policy descriptor ready for call_llm & evaluation
     final_policy_data = {
         "model": model,
         "timestamp": datetime.now().isoformat(),
@@ -761,53 +1173,70 @@ def run_grpo_training_loop(
         "memory_store_file": os.path.abspath(memory_store_file),
         "checkpoint_file": os.path.abspath(checkpoint_file),
         "memory_tools_schema": get_memory_tools_json_schemas(),
-        "final_stats": training_stats
+        "final_stats": training_stats,
     }
     with open(final_model_policy_file, "w", encoding="utf-8") as f:
         json.dump(final_policy_data, f, indent=2)
 
-    logger.info("\n=======================================================")
-    logger.info("AgeMem GRPO Training Run Completed Successfully!")
-    logger.info(f"Run Output Folder: {os.path.abspath(output_dir)}")
-    logger.info(f"Batch Objective J(θ) = {J_theta:.6f}")
-    logger.info(f"Final Trained Model Policy Descriptor: {final_model_policy_file}")
-    logger.info(f"Checkpoint saved to: {checkpoint_file}")
-    logger.info(f"Persistent Memory Store saved to: {memory_store_file}")
-    logger.info("=======================================================")
+    logger.info(f"\n{'='*60}")
+    logger.info("AgeMem GRPO Training Run Completed!")
+    logger.info(f"J(theta) = {J_theta:.6f}")
+    logger.info(f"Output: {os.path.abspath(output_dir)}")
+    logger.info(f"{'='*60}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run AgeMem Spider-Agent GRPO Training Pipeline")
-    parser.add_argument("--dataset_path", type=str, default="../../spider2-lite/spider2-lite.jsonl", help="Path to task dataset jsonl")
-    parser.add_argument("--full_training", action="store_true", help="Execute full training across ALL tasks in Spider 2.0-Lite with maximum step capacity")
-    parser.add_argument("--task_id", type=str, default=None, help="Specific task instance ID to run")
-    parser.add_argument("--sample", type=str, default=None, help="Stratified random sample by difficulty: easy,medium,hard counts (e.g. '4,3,3' = 4 easy + 3 medium + 3 hard)")
-    parser.add_argument("--no_sf", action="store_true", default=False, help="Filter out all Snowflake tasks (instance_id containing 'sf')")
-    parser.add_argument("--max_tasks", type=int, default=None, help="Maximum number of tasks to train on")
-    parser.add_argument("--num_rollouts", type=int, default=3, help="Number of parallel rollouts K in GRPO group")
-    parser.add_argument("--model", type=str, default="gpt-4o", help="Model name")
-    parser.add_argument("--output_dir", type=str, default="./agemem_training_results", help="Root directory for saving training run folders")
-    parser.add_argument("--max_stage1_steps", type=int, default=None, help="Max steps for Stage 1 (LTM Construction). Defaults to max (30) if omitted.")
-    parser.add_argument("--max_stage2_steps", type=int, default=None, help="Max steps for Stage 2 (STM Control under Distractors). Defaults to max (30) if omitted.")
-    parser.add_argument("--max_stage3_steps", type=int, default=None, help="Max steps for Stage 3 (Task Execution). Defaults to max (30) if omitted.")
-    parser.add_argument("--resume", action="store_true", help="Resume training from latest saved checkpoint")
-    parser.add_argument("--initial_memory_store", type=str, default=None, help="Path to initial LTM memory store snapshot (e.g. agemem_store_latest.json from a previous task run)")
-    parser.add_argument("--gold_dir", type=str, default="../../spider2-lite/evaluation_suite/gold", help="Path to gold evaluation directory containing spider2lite_eval.jsonl and exec_result/")
-    parser.add_argument("--beta", type=float, default=0.04, help="KL penalty coefficient β in J(θ) = (1/|E|) Σ [ρ·A − β·D_KL]")
-    parser.add_argument("--home_local", action="store_true", default=False, help="Route model through home PC via Cloudflare tunnel (spiderhunter.stream). Without this flag, non-API models are routed to vast.ai GPU.")
-    parser.add_argument("--train", action="store_true", default=False, help="Enable real GRPO weight training via server /v1/train endpoint")
-    parser.add_argument("--learning_rate", type=float, default=1e-6, help="Learning rate for GRPO LoRA weight updates")
-    parser.add_argument("--clip_eps", type=float, default=0.2, help="PPO-style clipping epsilon for importance ratio")
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=16, help="Gradient accumulation steps before optimizer.step()")
-    parser.add_argument("--max_seq_len", type=int, default=16384, help="Max sequence length for training forward pass")
-    parser.add_argument("--save_checkpoint_every", type=int, default=1, help="Save server LoRA checkpoint every N tasks")
-    parser.add_argument("--parallel_rollouts", type=int, default=1, help="Number of rollouts to run concurrently via vLLM continuous batching (e.g. 2 for 2x RTX 5090 TP=2). Independent of GPU count — all GPUs serve one vLLM instance, this controls concurrent HTTP clients.")
-    parser.add_argument("--ssh_host", type=str, default=None, help="SSH host for remote GPU instance (enables automatic vLLM <-> training server phase switching)")
-    parser.add_argument("--ssh_port", type=int, default=22, help="SSH port for remote GPU instance")
-    parser.add_argument("--tp", type=int, default=2, help="Tensor parallel size for vLLM on remote GPU")
-    parser.add_argument("--max_model_len", type=int, default=16384, help="Max model context length for vLLM")
-    parser.add_argument("--vllm_dtype", type=str, default="bfloat16", help="Data type for vLLM serving (bfloat16, float16, auto)")
-    parser.add_argument("--remote_model_path", type=str, default=None, help="Model path on the remote GPU (defaults to --model with prefix stripped)")
+    parser.add_argument("--dataset_path", type=str, default="../../spider2-lite/spider2-lite.jsonl")
+    parser.add_argument("--full_training", action="store_true")
+    parser.add_argument("--task_id", type=str, default=None)
+    parser.add_argument("--sample", type=str, default=None)
+    parser.add_argument("--no_sf", action="store_true", default=False)
+    parser.add_argument("--max_tasks", type=int, default=None)
+    parser.add_argument("--num_rollouts", type=int, default=3)
+    parser.add_argument("--model", type=str, default="gpt-4o")
+    parser.add_argument("--output_dir", type=str, default="./agemem_training_results")
+    parser.add_argument("--max_stage1_steps", type=int, default=None)
+    parser.add_argument("--max_stage2_steps", type=int, default=None)
+    parser.add_argument("--max_stage3_steps", type=int, default=None)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--initial_memory_store", type=str, default=None)
+    parser.add_argument("--gold_dir", type=str, default="../../spider2-lite/evaluation_suite/gold")
+    parser.add_argument("--beta", type=float, default=0.1)
+    parser.add_argument("--home_local", action="store_true", default=False)
+    parser.add_argument("--train", action="store_true", default=False)
+    parser.add_argument("--learning_rate", type=float, default=1e-5)
+    parser.add_argument("--clip_eps", type=float, default=0.0,
+                        help="Ratio clipping epsilon (0 = unclipped, as in paper)")
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=16)
+    parser.add_argument("--max_seq_len", type=int, default=32768)
+    parser.add_argument("--save_checkpoint_every", type=int, default=5,
+                        help="Save trainer checkpoint every N optimizer steps")
+    parser.add_argument("--parallel_rollouts", type=int, default=1)
+    parser.add_argument("--temperature", type=float, default=0.9,
+                        help="Sampling temperature for every rollout (was fixed at 0.7)")
+    parser.add_argument("--sigma_floor", type=float, default=0.1,
+                        help="Min denominator for group advantage normalization")
+    parser.add_argument("--max_train_steps", type=int, default=20,
+                        help="Cap on training steps per task, favouring memory-tool and "
+                             "final-answer steps (0 = train on all steps)")
+    parser.add_argument("--ssh_host", type=str, default=None)
+    parser.add_argument("--ssh_port", type=int, default=22)
+    parser.add_argument("--max_model_len", type=int, default=32768)
+    parser.add_argument("--vllm_model_path", type=str,
+                        default=ServerManager.DEFAULT_VLLM_MODEL,
+                        help="Model path for vLLM (INT4 compressed-tensors build)")
+    parser.add_argument("--served_model_name", type=str,
+                        default=ServerManager.DEFAULT_SERVED_NAME,
+                        help="Name vLLM serves the model under (--served-model-name)")
+    parser.add_argument("--trainer_model_path", type=str,
+                        default=ServerManager.DEFAULT_TRAINER_MODEL,
+                        help="Model path for trainer (bitsandbytes nf4)")
+    parser.add_argument("--keep_local_adapters_every", type=int, default=10,
+                        help="On the laptop keep every Nth step's adapter plus the newest; "
+                             "others pulled by this run are deleted (0 = keep all)")
+    parser.add_argument("--resume_adapter", type=str, default=None,
+                        help="Path to existing adapter on remote for trainer resume")
 
     args = parser.parse_args()
 
@@ -818,25 +1247,29 @@ def main():
         os.environ.setdefault("LOCAL_TRAIN_BASE", "https://spiderhunter.stream")
         if not args.model.startswith("local/"):
             args.model = f"local/{args.model}"
+    elif args.ssh_host:
+        args.model = f"vllm/{args.served_model_name}"
     elif not args.model.startswith(API_PREFIXES) and not args.model.startswith(("local/", "vllm/")):
         if not args.model.startswith("local/"):
             args.model = f"local/{args.model}"
 
-    # Load tasks from dataset
+    # The served model name is the fixed name vLLM uses for the base model
+    base_model_name = args.served_model_name
+
     tasks = load_task_configs(args.dataset_path)
     if not tasks:
-        logger.error(f"No tasks loaded from {args.dataset_path}. Check that the file exists and contains valid JSONL.")
+        logger.error(f"No tasks loaded from {args.dataset_path}")
         sys.exit(1)
 
     if args.no_sf:
         before = len(tasks)
         tasks = [t for t in tasks if "sf" not in t.get("instance_id", "")]
-        logger.info(f"--no_sf: filtered out {before - len(tasks)} Snowflake tasks ({len(tasks)} remaining)")
+        logger.info(f"--no_sf: filtered {before - len(tasks)} Snowflake tasks ({len(tasks)} remaining)")
 
     if args.sample:
         import random
         counts = [int(x) for x in args.sample.split(",")]
-        assert len(counts) == 3, "--sample requires exactly 3 values: easy,medium,hard (e.g. '4,3,3')"
+        assert len(counts) == 3, "--sample requires exactly 3 values: easy,medium,hard"
         n_easy, n_med, n_hard = counts
         by_diff = {"easy": [], "medium": [], "hard": []}
         for t in tasks:
@@ -847,14 +1280,13 @@ def main():
         for label, n in [("easy", n_easy), ("medium", n_med), ("hard", n_hard)]:
             pool = by_diff[label]
             if n > len(pool):
-                logger.warning(f"Requested {n} {label} tasks but only {len(pool)} available, using all")
+                logger.warning(f"Requested {n} {label} but only {len(pool)} available")
                 sampled.extend(pool)
             else:
                 sampled.extend(random.sample(pool, n))
         random.shuffle(sampled)
         tasks = sampled
-        logger.info(f"Sampled {len(tasks)} tasks by difficulty: {n_easy} easy, {n_med} medium, {n_hard} hard")
-        logger.info(f"Task IDs: {[t['instance_id'] for t in tasks]}")
+        logger.info(f"Sampled {len(tasks)} tasks: {[t['instance_id'] for t in tasks]}")
     elif args.task_id:
         task_ids = [tid.strip() for tid in args.task_id.split(",")]
         tasks = [t for t in tasks if t.get("instance_id") in task_ids]
@@ -862,11 +1294,8 @@ def main():
     if args.max_tasks and args.max_tasks > 0:
         tasks = tasks[:args.max_tasks]
 
-    # Construct timestamped run subfolder inside root output_dir
-    # e.g., agemem_training_results/20260727_full_agemem_training_results
     root_output_dir = args.output_dir
     date_str = datetime.now().strftime("%Y%m%d_%H%M")
-    
     if args.full_training:
         setting_tag = "full"
     elif args.sample:
@@ -877,34 +1306,37 @@ def main():
         setting_tag = f"subset_{args.max_tasks}tasks"
     else:
         setting_tag = "subset"
-
     run_folder_name = f"{date_str}_{setting_tag}_agemem_training_results"
     run_output_dir = os.path.join(root_output_dir, run_folder_name)
 
-    if args.full_training:
-        logger.info(f"🚀 --full_training ENABLED: Executing full training on all {len(tasks)} tasks with unconstrained maximum stage steps!")
+    logger.info(f"Loaded {len(tasks)} task(s). Output: {run_output_dir}")
 
-    logger.info(f"Loaded {len(tasks)} task(s) for AgeMem GRPO training.")
-    logger.info(f"Run Output Folder: {run_output_dir}")
-
-    # In spider-agent-lite, the environment setup script populates the ./examples directory for mounts
     source_data_dir = os.path.abspath("./examples")
 
-    # Create PhaseManager for automatic vLLM <-> training server switching
-    phase_manager = None
+    # Create ServerManager for two persistent servers
+    server_manager = None
     if args.ssh_host:
-        remote_model = args.remote_model_path
-        if not remote_model:
-            remote_model = args.model.replace("vllm/", "").replace("local/", "")
-        phase_manager = PhaseManager(
+        server_manager = ServerManager(
             ssh_host=args.ssh_host,
             ssh_port=args.ssh_port,
-            model_path=remote_model,
-            tp=args.tp,
+            vllm_model_path=args.vllm_model_path,
+            trainer_model_path=args.trainer_model_path,
+            served_model_name=args.served_model_name,
             max_model_len=args.max_model_len,
-            dtype=args.vllm_dtype,
+            resume_adapter=args.resume_adapter,
+            keep_local_every=args.keep_local_adapters_every,
         )
-        logger.info(f"PhaseManager enabled: {args.ssh_host}:{args.ssh_port}, model={remote_model}, tp={args.tp}")
+        logger.info(
+            f"ServerManager: {args.ssh_host}:{args.ssh_port}, "
+            f"vllm={args.vllm_model_path}, trainer={args.trainer_model_path}, "
+            f"served_as={args.served_model_name}"
+        )
+
+    # Set environment for the two separate tunnels
+    if args.ssh_host:
+        os.environ.setdefault("VLLM_API_BASE", "http://localhost:8000")
+        os.environ.setdefault("LOCAL_TRAIN_BASE", "http://localhost:8001")
+        os.environ.setdefault("VLLM_MAX_MODEL_LEN", str(args.max_model_len))
 
     run_grpo_training_loop(
         tasks=tasks,
@@ -926,7 +1358,11 @@ def main():
         max_seq_len=args.max_seq_len,
         save_checkpoint_every=args.save_checkpoint_every,
         parallel_rollouts=args.parallel_rollouts,
-        phase_manager=phase_manager,
+        temperature=args.temperature,
+        server_manager=server_manager,
+        sigma_floor=args.sigma_floor,
+        max_train_steps=args.max_train_steps,
+        base_model_name=base_model_name,
     )
 
 
