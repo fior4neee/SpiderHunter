@@ -1676,5 +1676,23 @@ class TestStage3ResultReminder(unittest.TestCase):
 
 
 
+
+class TestAllRolloutsFailed(unittest.TestCase):
+    def test_all_wrong_is_skipped(self):
+        from run_agemem_training import all_rollouts_failed
+        self.assertTrue(all_rollouts_failed([{"exec_acc": 0.0}] * 8))
+        self.assertTrue(all_rollouts_failed([{"exec_acc": 0.0, "error": "no result.csv"}, None]))
+
+    def test_one_correct_trains(self):
+        from run_agemem_training import all_rollouts_failed
+        self.assertFalse(all_rollouts_failed([{"exec_acc": 0.0}] * 7 + [{"exec_acc": 1.0}]))
+        self.assertFalse(all_rollouts_failed([{"exec_acc": 1}] * 8))
+
+    def test_no_results_is_not_a_failure(self):
+        from run_agemem_training import all_rollouts_failed
+        self.assertFalse(all_rollouts_failed([]))
+        self.assertFalse(all_rollouts_failed([None, None]))
+
+
 if __name__ == "__main__":
     unittest.main()

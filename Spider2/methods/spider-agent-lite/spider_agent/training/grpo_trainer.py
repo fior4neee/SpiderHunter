@@ -86,7 +86,7 @@ class GRPOTrainingClient:
             f"(beta={beta}, lr={learning_rate}, clip_eps={clip_eps})"
         )
 
-        resp = requests.post(endpoint, json=payload, headers=self._headers(), timeout=30)
+        resp = requests.post(endpoint, json=payload, headers=self._headers(), timeout=300)
         resp.raise_for_status()
         start_data = resp.json()
 

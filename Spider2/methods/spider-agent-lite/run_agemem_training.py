@@ -97,6 +97,12 @@ MEMORY_TOOL_ACTIONS = (
 _MEMORY_ACTION_RE = re.compile(r"^(?:%s)\b" % "|".join(MEMORY_TOOL_ACTIONS))
 
 
+def all_rollouts_failed(eval_results) -> bool:
+    """True when no rollout matched the gold answer (exec_acc < 1 for all)."""
+    results = [e for e in eval_results if e is not None]
+    return bool(results) and all(float(e.get("exec_acc", 0.0)) < 1.0 for e in results)
+
+
 def select_training_steps(
     candidates: List[Dict[str, Any]],
     max_steps: int,
@@ -832,6 +838,7 @@ def run_grpo_training_loop(
     sigma_floor: float = 0.1,
     max_train_steps: int = 20,
     base_model_name: str = "",
+    train_on_all_failed: bool = False,
 ):
     s1_steps = max_stage1_steps if max_stage1_steps is not None else 30
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
@@ -973,7 +980,15 @@ def run_grpo_training_loop(
 
         # === GRPO Weight Training Phase ===
         train_result = None
-        if training_client is not None and not group_skipped:
+        train_skip_reason = None
+        if group_skipped:
+            train_skip_reason = "no reward variance"
+        elif not train_on_all_failed and all_rollouts_failed(eval_results):
+            # Every rollout missed the gold answer: the only contrast left is style
+            # (step count, memory use), so don't train on it.
+            train_skip_reason = "all rollouts failed"
+            logger.info(f"Skipping GRPO update for {instance_id}: all {num_rollouts_K} rollouts failed")
+        if training_client is not None and train_skip_reason is None:
             experience_buffer = []
             _bash_skip = re.compile(r'^Bash\(code=["\'](?:ls|cat|head|tail|grep|wc|echo|pwd|cd|find|file|du|df)\b', re.IGNORECASE)
             skipped_steps = 0
@@ -1115,6 +1130,7 @@ def run_grpo_training_loop(
             "reward_breakdowns": getattr(grpo_engine, "last_breakdowns", None),
             "group_trajectories": group_trajectories,
             "train_result": train_result,
+            "train_skip_reason": train_skip_reason,
             "model_used": current_vllm_model,
         }
         with open(out_path, "w", encoding="utf-8") as f:
@@ -1217,6 +1233,9 @@ def main():
                         help="Sampling temperature for every rollout (was fixed at 0.7)")
     parser.add_argument("--sigma_floor", type=float, default=0.1,
                         help="Min denominator for group advantage normalization")
+    parser.add_argument("--train_on_all_failed", action="store_true", default=False,
+                        help="Also train on tasks where every rollout is wrong "
+                             "(default: skip them; only the style-based rewards differ)")
     parser.add_argument("--max_train_steps", type=int, default=20,
                         help="Cap on training steps per task, favouring memory-tool and "
                              "final-answer steps (0 = train on all steps)")
@@ -1362,6 +1381,7 @@ def main():
         server_manager=server_manager,
         sigma_floor=args.sigma_floor,
         max_train_steps=args.max_train_steps,
+        train_on_all_failed=args.train_on_all_failed,
         base_model_name=base_model_name,
     )
 
