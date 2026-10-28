@@ -278,14 +278,18 @@ class StepwiseGRPO:
     where:
       |E|       = total experience steps across the batch
       ρ_t       = π_θ(a_t|s_t) / π_θ_old(a_t|s_t)   (unclipped by default)
-      A_T       = (R_k − μ_G) / max(σ_G, σ_floor)    terminal advantage, broadcast
+      A_T       = R_k − μ_G                          terminal advantage, broadcast
+                  (adv_norm="none", Dr. GRPO default). With adv_norm="std":
+                  A_T = (R_k − μ_G) / max(σ_G, σ_floor), which inflates
+                  low-variance (all-right / all-wrong) groups.
       σ_G       = sample std dev (ddof=1) of group rewards
-      σ_floor   = minimum divisor to prevent giant advantages from near-equal rewards
+      σ_floor   = minimum divisor when adv_norm="std"
       D_KL_t    = exp(log π_ref − log π_θ) − (log π_ref − log π_θ) − 1
       π_ref     = base model with LoRA adapter disabled
-      β         = KL penalty coefficient (default 0.1)
+      β         = KL penalty coefficient
 
-    If clip_eps > 0, ρ_t is clipped to [1−ε, 1+ε].
+    If clip_eps > 0 the ratio term is the PPO surrogate
+    min(ρ_t · A_T, clip(ρ_t, 1−ε, 1+ε) · A_T).
     """
     def __init__(
         self,
@@ -293,13 +297,17 @@ class StepwiseGRPO:
         clip_eps: float = 0.0,
         beta: float = 0.1,
         sigma_floor: float = 0.1,
-        eps: float = 1e-8
+        eps: float = 1e-8,
+        adv_norm: str = "none",
     ):
+        if adv_norm not in ("none", "std"):
+            raise ValueError(f"adv_norm must be 'none' or 'std', got {adv_norm!r}")
         self.reward_calculator = reward_calculator or CompositeRewardCalculator()
         self.clip_eps = clip_eps
         self.beta = beta
         self.sigma_floor = sigma_floor
         self.eps = eps
+        self.adv_norm = adv_norm
 
     def compute_group_advantages(
         self,
@@ -310,7 +318,7 @@ class StepwiseGRPO:
         Given K parallel trajectories for the same task in group G:
         1. Compute terminal composite reward R(tau_k) for each trajectory.
         2. Calculate group mean mu_G and sample std sigma_G (ddof=1).
-        3. A_T = (r_k - mu_G) / max(sigma_G, sigma_floor).
+        3. A_T = r_k - mu_G, or (r_k - mu_G) / max(sigma_G, sigma_floor) with adv_norm="std".
         4. Broadcast A_t = A_T to all steps across Stage 1, Stage 2, Stage 3.
 
         Returns (processed_group, skipped). If sigma_G < eps the group is
@@ -340,7 +348,7 @@ class StepwiseGRPO:
                 processed_group.append((rewards[k], 0.0, []))
             return processed_group, True
 
-        denom = max(sigma_G, self.sigma_floor)
+        denom = max(sigma_G, self.sigma_floor) if self.adv_norm == "std" else 1.0
 
         processed_group = []
         for k in range(K):
@@ -360,8 +368,8 @@ class StepwiseGRPO:
             processed_group.append((r_k, A_T, annotated_steps))
 
         logger.info(
-            f"GRPO Group Advantages (K={K}): mu_G={mu_G:.4f}, sigma_G={sigma_G:.4f}, "
-            f"denom={denom:.4f}, rewards={[f'{r:.4f}' for r in rewards]}"
+            f"GRPO Group Advantages (K={K}, norm={self.adv_norm}): mu_G={mu_G:.4f}, "
+            f"sigma_G={sigma_G:.4f}, denom={denom:.4f}, rewards={[f'{r:.4f}' for r in rewards]}"
         )
         return processed_group, False
 
@@ -374,8 +382,8 @@ class StepwiseGRPO:
 
         J(θ) = (1/|E|) Σ_q Σ_k Σ_t [ ρ_t · A_T − β · D_KL_t ]
 
-        where ρ_t = exp(new_lp_t − old_lp_t), optionally clipped to [1−ε, 1+ε]
-        when self.clip_eps > 0 (default: unclipped, as in the paper).
+        where ρ_t = exp(new_lp_t − old_lp_t). When self.clip_eps > 0 the ratio
+        term is the PPO surrogate min(ρ_t·A_t, clip(ρ_t, 1−ε, 1+ε)·A_t).
         D_KL_t = exp(ref_lp_t − new_lp_t) − (ref_lp_t − new_lp_t) − 1.
 
         Each entry in batch_data is a dict with keys:
@@ -409,17 +417,19 @@ class StepwiseGRPO:
                     ref_lp = ref_lps[k][t] if k < len(ref_lps) and t < len(ref_lps[k]) else 0.0
 
                     rho_t = math.exp(min(new_lp - old_lp, 20.0))
-                    if self.clip_eps > 0:
-                        rho_t = max(1.0 - self.clip_eps, min(1.0 + self.clip_eps, rho_t))
                     all_rhos.append(rho_t)
 
                     A_t = steps[t]["advantage_A_t"]
+                    ratio_term = rho_t * A_t
+                    if self.clip_eps > 0:
+                        clipped = max(1.0 - self.clip_eps, min(1.0 + self.clip_eps, rho_t))
+                        ratio_term = min(ratio_term, clipped * A_t)
                     diff = ref_lp - new_lp
                     D_KL_t = math.exp(min(diff, 20.0)) - diff - 1.0
 
-                    step_obj = rho_t * A_t - self.beta * D_KL_t
+                    step_obj = ratio_term - self.beta * D_KL_t
                     task_obj += step_obj
-                    task_ratio_term += rho_t * A_t
+                    task_ratio_term += ratio_term
                     task_kl += D_KL_t
                     task_steps += 1
 

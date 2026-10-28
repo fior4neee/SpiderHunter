@@ -103,6 +103,13 @@ def all_rollouts_failed(eval_results) -> bool:
     return bool(results) and all(float(e.get("exec_acc", 0.0)) < 1.0 for e in results)
 
 
+def all_rollouts_correct(eval_results) -> bool:
+    """True when every rollout matched the gold answer (exec_acc == 1 for all)."""
+    results = [e for e in eval_results if e is not None]
+    return (bool(results) and len(results) == len(eval_results)
+            and all(float(e.get("exec_acc", 0.0)) >= 1.0 for e in results))
+
+
 def select_training_steps(
     candidates: List[Dict[str, Any]],
     max_steps: int,
@@ -839,6 +846,8 @@ def run_grpo_training_loop(
     max_train_steps: int = 20,
     base_model_name: str = "",
     train_on_all_failed: bool = False,
+    train_on_all_correct: bool = False,
+    adv_norm: str = "none",
 ):
     s1_steps = max_stage1_steps if max_stage1_steps is not None else 30
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
@@ -851,13 +860,17 @@ def run_grpo_training_loop(
         logger.info(f"Initial Memory Store: {initial_memory_store}")
 
     os.makedirs(output_dir, exist_ok=True)
-    grpo_engine = StepwiseGRPO(beta=beta, clip_eps=clip_eps, sigma_floor=sigma_floor)
+    grpo_engine = StepwiseGRPO(beta=beta, clip_eps=clip_eps, sigma_floor=sigma_floor,
+                               adv_norm=adv_norm)
 
     training_client = None
     if train:
         training_client = GRPOTrainingClient()
         logger.info(f"GRPO training ENABLED: lr={learning_rate}, beta={beta}, "
-                     f"clip_eps={clip_eps}, sigma_floor={sigma_floor}")
+                     f"clip_eps={clip_eps}, adv_norm={adv_norm}"
+                     + (f", sigma_floor={sigma_floor}" if adv_norm == "std" else "")
+                     + f", skip all-failed={not train_on_all_failed}, "
+                     f"skip all-correct={not train_on_all_correct}")
 
     checkpoint_file = os.path.join(output_dir, "checkpoint_latest.json")
     memory_store_file = os.path.join(output_dir, "agemem_store_latest.json")
@@ -988,6 +1001,10 @@ def run_grpo_training_loop(
             # (step count, memory use), so don't train on it.
             train_skip_reason = "all rollouts failed"
             logger.info(f"Skipping GRPO update for {instance_id}: all {num_rollouts_K} rollouts failed")
+        elif not train_on_all_correct and all_rollouts_correct(eval_results):
+            # Every rollout is right: same style-only contrast as the all-failed case.
+            train_skip_reason = "all rollouts correct"
+            logger.info(f"Skipping GRPO update for {instance_id}: all {num_rollouts_K} rollouts correct")
         if training_client is not None and train_skip_reason is None:
             experience_buffer = []
             _bash_skip = re.compile(r'^Bash\(code=["\'](?:ls|cat|head|tail|grep|wc|echo|pwd|cd|find|file|du|df)\b', re.IGNORECASE)
@@ -1218,7 +1235,12 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--initial_memory_store", type=str, default=None)
     parser.add_argument("--gold_dir", type=str, default="../../spider2-lite/evaluation_suite/gold")
-    parser.add_argument("--beta", type=float, default=0.1)
+    parser.add_argument("--beta", type=float, default=0.0,
+                        help="KL penalty weight. 0 = no KL term (KL is still sampled "
+                             "on every 4th step and logged as a health metric)")
+    parser.add_argument("--adv_norm", choices=["none", "std"], default="none",
+                        help="'none' = Dr. GRPO advantages (R - mean); "
+                             "'std' = divide by group std (old behaviour)")
     parser.add_argument("--home_local", action="store_true", default=False)
     parser.add_argument("--train", action="store_true", default=False)
     parser.add_argument("--learning_rate", type=float, default=1e-5)
@@ -1233,6 +1255,9 @@ def main():
                         help="Sampling temperature for every rollout (was fixed at 0.7)")
     parser.add_argument("--sigma_floor", type=float, default=0.1,
                         help="Min denominator for group advantage normalization")
+    parser.add_argument("--train_on_all_correct", action="store_true", default=False,
+                        help="Also train on tasks where every rollout is right "
+                             "(default: skip them; only the style-based rewards differ)")
     parser.add_argument("--train_on_all_failed", action="store_true", default=False,
                         help="Also train on tasks where every rollout is wrong "
                              "(default: skip them; only the style-based rewards differ)")
@@ -1382,6 +1407,8 @@ def main():
         sigma_floor=args.sigma_floor,
         max_train_steps=args.max_train_steps,
         train_on_all_failed=args.train_on_all_failed,
+        train_on_all_correct=args.train_on_all_correct,
+        adv_norm=args.adv_norm,
         base_model_name=base_model_name,
     )
 

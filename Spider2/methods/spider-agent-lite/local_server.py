@@ -136,6 +136,9 @@ def load_model(model_path: str, lora_rank: int = 16, lora_alpha: int = 32,
 
 
 _TRUNCATION_MARK = "\n[... shortened for training ...]\n"
+# With beta == 0 the KL term has no gradient, so the reference (adapter-off)
+# pass is only run on every Nth step to keep KL visible as a health metric.
+KL_MONITOR_EVERY = 4
 
 
 def _truncate_messages(messages: List[Dict[str, str]], response_text: str,
@@ -324,9 +327,12 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                     gap = abs(trainer_seq_lp - vllm_lp) / max(1, len(old_tlp))
                     vllm_logprob_gaps.append(gap)
 
-                with model.disable_adapter():
-                    ref_tlp = compute_response_token_log_probs(msgs, resp, max_seq_len, enable_grad=False)
-                ref_token_lps.append(ref_tlp.detach())
+                if beta > 0 or i % KL_MONITOR_EVERY == 0:
+                    with model.disable_adapter():
+                        ref_tlp = compute_response_token_log_probs(msgs, resp, max_seq_len, enable_grad=False)
+                    ref_token_lps.append(ref_tlp.detach())
+                else:
+                    ref_token_lps.append(None)
             except torch.cuda.OutOfMemoryError:
                 logger.warning(f"OOM on baseline step {i}, will skip in training pass too")
                 baseline_skipped.add(i)
@@ -369,6 +375,7 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         optimizer.zero_grad(set_to_none=True)
         total_loss = 0.0
         total_kl = 0.0
+        kl_steps = 0
         total_ratio = 0.0
         max_ratio = 0.0
         steps_processed = 0
@@ -400,35 +407,41 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 old_seq = old_tlp.sum()
                 rho = torch.exp(new_seq - old_seq)
 
+                adv_tensor = torch.tensor(advantage, device=device, dtype=torch.float32)
                 if clip_eps > 0:
+                    # PPO surrogate: clipping only removes the gradient that would push
+                    # the ratio further past the trust region, never the pull back.
                     rho_clipped = torch.clamp(rho, 1.0 - clip_eps, 1.0 + clip_eps)
+                    surrogate = torch.min(rho * adv_tensor, rho_clipped * adv_tensor)
                 else:
                     rho_clipped = rho
+                    surrogate = rho * adv_tensor
 
-                min_len = min(len(ref_tlp), len(new_tlp))
-                if min_len > 0:
-                    ref_slice = ref_tlp[:min_len]
-                    new_slice = new_tlp[:min_len]
-                    diff = ref_slice - new_slice
-                    kl_per_token = torch.exp(diff) - diff - 1.0
-                    kl = kl_per_token.mean()
+                kl_measured = ref_tlp is not None and min(len(ref_tlp), len(new_tlp)) > 0
+                if kl_measured:
+                    min_len = min(len(ref_tlp), len(new_tlp))
+                    diff = ref_tlp[:min_len] - new_tlp[:min_len]
+                    kl = (torch.exp(diff) - diff - 1.0).mean()
+                    if beta == 0:
+                        kl = kl.detach()  # monitoring only
                 else:
                     kl = torch.tensor(0.0, device=device)
 
-                adv_tensor = torch.tensor(advantage, device=device, dtype=torch.float32)
-                loss = -rho_clipped * adv_tensor + beta * kl
+                loss = -surrogate + beta * kl
 
                 scaled_loss = loss / grad_accum
                 scaled_loss.backward()
 
                 total_loss += loss.item()
-                total_kl += kl.item()
+                if kl_measured:
+                    total_kl += kl.item()
+                    kl_steps += 1
                 rho_val = rho.item()
                 total_ratio += rho_val
                 max_ratio = max(max_ratio, rho_val)
                 steps_processed += 1
 
-                del new_tlp, new_seq, old_seq, rho, rho_clipped, kl, adv_tensor, loss, scaled_loss
+                del new_tlp, new_seq, old_seq, rho, rho_clipped, surrogate, kl, adv_tensor, loss, scaled_loss
 
             except torch.cuda.OutOfMemoryError:
                 logger.warning(f"OOM on training step {i}, skipping")
@@ -456,7 +469,7 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 avg_loss = total_loss / steps_processed
                 logger.info(
                     f"Step {i+1}/{total_steps} | loss={avg_loss:.4f} | "
-                    f"kl={total_kl/steps_processed:.4f} | "
+                    f"kl={total_kl/max(kl_steps, 1):.4f} | "
                     f"mean_rho={total_ratio/steps_processed:.4f} | "
                     f"max_rho={max_ratio:.4f}"
                 )
@@ -492,7 +505,7 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
 
     result = {
         "loss": total_loss / max(steps_processed, 1),
-        "mean_kl": total_kl / max(steps_processed, 1),
+        "mean_kl": total_kl / max(kl_steps, 1),
         "mean_ratio": total_ratio / max(steps_processed, 1),
         "max_ratio": max_ratio,
         "steps_processed": steps_processed,

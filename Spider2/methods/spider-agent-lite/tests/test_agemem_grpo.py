@@ -143,9 +143,9 @@ class TestAdvantageComputation(unittest.TestCase):
             self.assertAlmostEqual(A_T, 0.0)
 
     def test_ddof1_used(self):
-        """Standard deviation must use ddof=1 (sample std)."""
+        """With adv_norm="std", the standard deviation must use ddof=1 (sample std)."""
         import numpy as np
-        grpo = StepwiseGRPO(sigma_floor=0.0001)
+        grpo = StepwiseGRPO(sigma_floor=0.0001, adv_norm="std")
         t1 = self._make_trajectory(True)
         t2 = self._make_trajectory(False)
         trajectories = [t1, t2]
@@ -536,18 +536,27 @@ class TestClippingDefault(unittest.TestCase):
         rho = math.exp(-1.0 - (-5.0))  # exp(4) ≈ 54.6
         self.assertAlmostEqual(stats["mean_rho"], rho, places=1)
 
-    def test_clipped_ratio(self):
-        """With clip_eps=0.2, ratio is clamped to [0.8, 1.2]."""
-        grpo = StepwiseGRPO(clip_eps=0.2, beta=0.0)
-        batch_data = [{
+    def _batch(self, adv):
+        return [{
             "instance_id": "test",
-            "processed_group": [(0.5, 1.0, [{"advantage_A_t": 1.0, "stage": "tau_1", "step_idx": 0}])],
+            "processed_group": [(0.5, adv, [{"advantage_A_t": adv, "stage": "tau_1", "step_idx": 0}])],
             "old_log_probs": [[-5.0]],
-            "new_log_probs": [[-1.0]],
+            "new_log_probs": [[-1.0]],  # rho = exp(4) ≈ 54.6
             "ref_log_probs": [[-1.0]],
         }]
-        _, stats = grpo.compute_batch_objective(batch_data)
-        self.assertAlmostEqual(stats["mean_rho"], 1.2, places=4)
+
+    def test_clipped_ratio_positive_advantage(self):
+        """PPO surrogate: with A > 0 a ratio above 1+eps is capped at (1+eps)·A."""
+        grpo = StepwiseGRPO(clip_eps=0.2, beta=0.0)
+        J, _ = grpo.compute_batch_objective(self._batch(1.0))
+        self.assertAlmostEqual(J, 1.2, places=4)
+
+    def test_clipped_ratio_negative_advantage_keeps_pull_back(self):
+        """PPO surrogate: with A < 0 the unclipped (worse) term is kept, so the
+        objective still pushes an over-grown ratio back down."""
+        grpo = StepwiseGRPO(clip_eps=0.2, beta=0.0)
+        J, _ = grpo.compute_batch_objective(self._batch(-1.0))
+        self.assertAlmostEqual(J, -math.exp(4.0), places=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1692,6 +1701,50 @@ class TestAllRolloutsFailed(unittest.TestCase):
         from run_agemem_training import all_rollouts_failed
         self.assertFalse(all_rollouts_failed([]))
         self.assertFalse(all_rollouts_failed([None, None]))
+
+
+class TestDrGRPOAdvantages(unittest.TestCase):
+    def _groups(self, accs):
+        traj = {"tau_1": {"trajectory": []}, "tau_2": {"trajectory": []},
+                "tau_3": {"trajectory": [{"action": "Terminate(output='result.csv')"}]}}
+        return [copy.deepcopy(traj) for _ in accs], [{"exec_acc": a} for a in accs]
+
+    def test_default_is_mean_centred_only(self):
+        grpo = StepwiseGRPO()
+        self.assertEqual(grpo.adv_norm, "none")
+        trajs, evals = self._groups([1.0, 0.0, 0.0, 1.0])
+        processed, skipped = grpo.compute_group_advantages(trajs, evals)
+        self.assertFalse(skipped)
+        rewards = [r for r, _, _ in processed]
+        mu = sum(rewards) / len(rewards)
+        for r, a, _ in processed:
+            self.assertAlmostEqual(a, r - mu, places=6)
+
+    def test_std_mode_divides(self):
+        import numpy as np
+        grpo = StepwiseGRPO(adv_norm="std", sigma_floor=0.0)
+        trajs, evals = self._groups([1.0, 0.0, 0.0, 1.0])
+        processed, _ = grpo.compute_group_advantages(trajs, evals)
+        rewards = [r for r, _, _ in processed]
+        mu, sd = float(np.mean(rewards)), float(np.std(rewards, ddof=1))
+        for r, a, _ in processed:
+            self.assertAlmostEqual(a, (r - mu) / sd, places=6)
+
+    def test_bad_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            StepwiseGRPO(adv_norm="zscore")
+
+
+class TestAllRolloutsCorrect(unittest.TestCase):
+    def test_all_right(self):
+        from run_agemem_training import all_rollouts_correct
+        self.assertTrue(all_rollouts_correct([{"exec_acc": 1.0}] * 8))
+
+    def test_one_wrong_or_missing(self):
+        from run_agemem_training import all_rollouts_correct
+        self.assertFalse(all_rollouts_correct([{"exec_acc": 1.0}] * 7 + [{"exec_acc": 0.0}]))
+        self.assertFalse(all_rollouts_correct([{"exec_acc": 1.0}] * 7 + [None]))
+        self.assertFalse(all_rollouts_correct([]))
 
 
 if __name__ == "__main__":
