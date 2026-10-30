@@ -57,6 +57,7 @@ class GRPOTrainingClient:
         beta: float = 0.1,
         clip_eps: float = 0.0,
         learning_rate: float = 1e-5,
+        dual_clip_c: float = 0.0,
         gradient_accumulation_steps: int = 4,
         max_seq_len: int = 32768,
         checkpoint_every: int = 5,
@@ -75,6 +76,7 @@ class GRPOTrainingClient:
             "experience": experience_buffer,
             "beta": beta,
             "clip_eps": clip_eps,
+            "dual_clip_c": dual_clip_c,
             "learning_rate": learning_rate,
             "gradient_accumulation_steps": gradient_accumulation_steps,
             "max_seq_len": max_seq_len,
@@ -83,7 +85,7 @@ class GRPOTrainingClient:
 
         logger.info(
             f"Submitting {len(experience_buffer)} experience steps for GRPO training "
-            f"(beta={beta}, lr={learning_rate}, clip_eps={clip_eps})"
+            f"(beta={beta}, lr={learning_rate}, clip_eps={clip_eps}, dual_clip_c={dual_clip_c})"
         )
 
         resp = requests.post(endpoint, json=payload, headers=self._headers(), timeout=300)

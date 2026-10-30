@@ -1747,5 +1747,177 @@ class TestAllRolloutsCorrect(unittest.TestCase):
         self.assertFalse(all_rollouts_correct([]))
 
 
+class TestTokenPolicyLoss(unittest.TestCase):
+    """Per-token PPO loss in local_server.token_policy_loss (CPU only)."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import torch  # noqa: F401
+            import local_server
+        except Exception as e:  # pragma: no cover - needs torch/transformers/peft
+            raise unittest.SkipTest(f"local_server not importable: {e}")
+        cls.torch = torch
+        cls.ls = local_server
+
+    def _loss(self, log_ratio, adv, clip_eps=0.2, dual=0.0):
+        torch = self.torch
+        old = torch.zeros(len(log_ratio))
+        new = torch.tensor(log_ratio, dtype=torch.float32, requires_grad=True)
+        loss, stats = self.ls.token_policy_loss(new, old, adv, clip_eps=clip_eps, dual_clip_c=dual)
+        loss.backward()
+        return loss.item(), new.grad.tolist(), stats
+
+    def test_on_policy_is_plain_policy_gradient(self):
+        # rho = 1 everywhere: loss = -A * n / NORM, gradient -A / NORM per token
+        loss, grad, stats = self._loss([0.0, 0.0, 0.0], 0.5)
+        norm = self.ls.LOSS_TOKEN_NORM
+        self.assertAlmostEqual(loss, -1.5 / norm, places=6)
+        for g in grad:
+            self.assertAlmostEqual(g, -0.5 / norm, places=6)
+        self.assertEqual(stats["clipped"], 0)
+
+    def test_ratio_is_per_token_not_per_sequence(self):
+        # 300 tokens each drifting by 0.01 nats: sequence ratio would be e^3 ~ 20,
+        # per-token ratios stay ~1.01
+        _, _, stats = self._loss([0.01] * 300, 1.0)
+        self.assertLess(stats["ratio_max"], 1.02)
+
+    def test_positive_adv_above_clip_has_no_gradient(self):
+        _, grad, stats = self._loss([math.log(2.0)], 1.0)
+        self.assertEqual(grad, [0.0])
+        self.assertEqual(stats["clipped"], 1)
+
+    def test_negative_adv_above_clip_pulls_back_without_dual_clip(self):
+        _, grad, stats = self._loss([math.log(10.0)], -1.0)
+        self.assertGreater(grad[0], 0.0)  # loss rises with log-ratio -> pushed down
+        self.assertEqual(stats["dual_clipped"], 0)
+
+    def test_dual_clip_caps_extreme_negative_tokens(self):
+        loss, grad, stats = self._loss([math.log(10.0)], -1.0, dual=3.0)
+        self.assertAlmostEqual(loss, 3.0 / self.ls.LOSS_TOKEN_NORM, places=6)
+        self.assertEqual(grad, [0.0])
+        self.assertEqual(stats["dual_clipped"], 1)
+
+    def test_dual_clip_leaves_moderate_tokens_alone(self):
+        # rho = 2 < c = 3: same as plain PPO
+        a = self._loss([math.log(2.0)], -1.0, dual=0.0)
+        b = self._loss([math.log(2.0)], -1.0, dual=3.0)
+        self.assertAlmostEqual(a[0], b[0], places=7)
+        self.assertEqual(b[2]["dual_clipped"], 0)
+
+    def test_dual_clip_ignored_for_positive_advantage(self):
+        a = self._loss([math.log(10.0)], 1.0, dual=0.0)
+        b = self._loss([math.log(10.0)], 1.0, dual=3.0)
+        self.assertAlmostEqual(a[0], b[0], places=7)
+
+
+class TestFilterDoneTasks(unittest.TestCase):
+    def test_skips_finished_keeps_rest_in_order(self):
+        import tempfile
+        from run_agemem_training import filter_done_tasks
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("ga008_agemem_grpo.json", "local286_agemem_grpo.json",
+                         "ga032_experience_buffer.json"):
+                open(os.path.join(d, name), "w").close()
+            os.mkdir(os.path.join(d, "ga032_r0"))
+            tasks = [{"instance_id": i} for i in ("ga008", "ga032", "local286", "bq001")]
+            kept = [t["instance_id"] for t in filter_done_tasks(tasks, [d])]
+        self.assertEqual(kept, ["ga032", "bq001"])
+
+
+class TestContinueFrom(unittest.TestCase):
+    def _write(self, d, name, obj=None):
+        with open(os.path.join(d, name), "w") as f:
+            json.dump(obj if obj is not None else {}, f)
+
+    def test_inherited_tasks_are_skipped(self):
+        import tempfile
+        from run_agemem_training import filter_done_tasks, INHERITED_DONE_FILE
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, "bq001_agemem_grpo.json")
+            self._write(d, INHERITED_DONE_FILE, ["ga008", "local286"])
+            tasks = [{"instance_id": i} for i in ("ga008", "bq001", "local286", "bq002")]
+            kept = [t["instance_id"] for t in filter_done_tasks(tasks, [d])]
+        self.assertEqual(kept, ["bq002"])
+
+    def test_latest_adapter_is_highest_step(self):
+        import tempfile
+        from run_agemem_training import latest_adapter_in
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, "a_agemem_grpo.json", {"model_used": "vllm/resume_step_9_bq402"})
+            self._write(d, "b_agemem_grpo.json", {"model_used": "vllm/step_23_local131"})
+            self._write(d, "c_agemem_grpo.json", {"model_used": "vllm/step_32_local202"})
+            self._write(d, "d_agemem_grpo.json", {"model_used": "vllm/qwen-27b"})
+            self.assertEqual(latest_adapter_in(d), "step_32_local202")
+
+    def test_resumed_but_untrained_run_points_to_resumed_adapter(self):
+        import tempfile
+        from run_agemem_training import latest_adapter_in
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, "a_agemem_grpo.json", {"model_used": "vllm/resume_step_32_local202"})
+            self.assertEqual(latest_adapter_in(d), "step_32_local202")
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(latest_adapter_in(d))
+
+
+class TestFastMemoryLoad(unittest.TestCase):
+    """load_memories_from_file must give the same store as add_memory() one by one."""
+
+    def _embedder(self):
+        from spider_agent.agent.memory import Embedder
+        e = Embedder.__new__(Embedder)       # fallback (term-frequency) embedder, no model load
+        e.model_name, e.model, e._encode_lock = "fallback-test", None, None
+        return e
+
+    def _slow_load(self, store, items):
+        for it in items:
+            if it.get("content"):
+                store.add_memory(it["content"], it.get("metadata", {}), memory_id=it.get("memory_id"))
+
+    def _check(self, items, preexisting=()):
+        import tempfile
+        from spider_agent.agent.memory import MemoryStore
+        emb = self._embedder()
+        slow, fast = MemoryStore(embedder=emb), MemoryStore(embedder=emb)
+        for st in (slow, fast):
+            for c in preexisting:
+                st.add_memory(c)
+        self._slow_load(slow, items)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(items, f)
+        try:
+            fast.load_memories_from_file(f.name)
+            fast2 = MemoryStore(embedder=emb)          # second load hits the cache
+            for c in preexisting:
+                fast2.add_memory(c)
+            fast2.load_memories_from_file(f.name)
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(list(slow.memories), [k for k in fast.memories if k in slow.memories or True])
+        self.assertEqual(set(slow.memories), set(fast.memories))
+        self.assertEqual(set(fast.memories), set(fast2.memories))
+
+    def test_duplicates_and_ids_match_slow_path(self):
+        items = [
+            {"memory_id": "m1", "content": "orders table has order_id customer_id amount"},
+            {"memory_id": "m2", "content": "orders table has order_id customer_id amount"},   # exact dup
+            {"memory_id": "m3", "content": "customers table joins orders on customer_id"},
+            {"memory_id": "m1", "content": "different text but repeated id"},                # repeated id
+            {"memory_id": "m4", "content": "use strftime for monthly grouping in sqlite"},
+            {"content": ""},
+        ]
+        self._check(items)
+        self._check(items, preexisting=["use strftime for monthly grouping in sqlite"])
+
+    def test_real_store_file_if_present(self):
+        path = "/data/agemem_training_results/20261029_2320_subset_agemem_training_results/agemem_store_latest.json"
+        if not os.path.exists(path):
+            self.skipTest("store file not present")
+        with open(path) as f:
+            items = json.load(f)
+        self._check(items[:300])
+
+
 if __name__ == "__main__":
     unittest.main()

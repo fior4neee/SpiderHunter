@@ -2,6 +2,7 @@ import os
 import json
 import uuid
 import time
+import threading
 # pyrefly: ignore [missing-import]
 import numpy as np
 import logging
@@ -21,24 +22,39 @@ class Embedder:
     """
     Dynamic embedding utility using sentence-transformers (e.g., all-mpnet-base-v2)
     with a robust fallback to deterministic TF-IDF / term-frequency vectorization.
+
+    The SentenceTransformer is loaded once per process and shared by every Embedder
+    (parallel rollouts run as threads), with a lock around encode because the
+    tokenizer is not safe to use from several threads at once.
     """
+    _shared_models: Dict[str, Any] = {}
+    _shared_locks: Dict[str, threading.Lock] = {}
+    _load_lock = threading.Lock()
+
     def __init__(self, model_name: str = "all-mpnet-base-v2"):
         self.model_name = model_name
         self.model = None
+        self._encode_lock = None
         if _SENTENCE_TRANSFORMERS_AVAILABLE:
-            try:
-                self.model = SentenceTransformer(model_name)
-                logger.info(f"Loaded embedding model: {model_name}")
-            except Exception as e:
-                logger.warning(f"Could not load SentenceTransformer '{model_name}': {e}. Using fallback embedder.")
-                self.model = None
+            with Embedder._load_lock:
+                if model_name not in Embedder._shared_models:
+                    try:
+                        Embedder._shared_models[model_name] = SentenceTransformer(model_name)
+                        logger.info(f"Loaded embedding model: {model_name}")
+                    except Exception as e:
+                        logger.warning(f"Could not load SentenceTransformer '{model_name}': {e}. Using fallback embedder.")
+                        Embedder._shared_models[model_name] = None
+                    Embedder._shared_locks[model_name] = threading.Lock()
+                self.model = Embedder._shared_models[model_name]
+                self._encode_lock = Embedder._shared_locks[model_name]
 
     def encode(self, texts: List[str]) -> np.ndarray:
         if not texts:
             return np.empty((0, 768))
         if self.model is not None:
             try:
-                embeddings = self.model.encode(texts, convert_to_numpy=True, show_progress_bar=False)
+                with self._encode_lock:
+                    embeddings = self.model.encode(texts, convert_to_numpy=True, show_progress_bar=False)
                 # Normalize for cosine similarity
                 norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
                 norms[norms == 0] = 1.0
@@ -79,20 +95,24 @@ class MemoryStore:
         self.memories: Dict[str, MemoryItem] = {}
         self.duplicate_threshold = duplicate_threshold
 
+    @staticmethod
+    def _tokens(text: str) -> set:
+        return set(w.lower() for w in text.split() if w.isalnum())
+
+    @staticmethod
+    def _jaccard_sets(tokens_a: set, tokens_b: set) -> float:
+        if not tokens_a and not tokens_b:
+            return 1.0
+        if not tokens_a or not tokens_b:
+            return 0.0
+        return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+
     def _jaccard_similarity(self, text_a: str, text_b: str) -> float:
         """
         Token-level Jaccard similarity of alphanumeric token sets.
         Provides a sparse-model-safe duplicate signal when cosine scores are noisy.
         """
-        tokens_a = set(w.lower() for w in text_a.split() if w.isalnum())
-        tokens_b = set(w.lower() for w in text_b.split() if w.isalnum())
-        if not tokens_a and not tokens_b:
-            return 1.0
-        if not tokens_a or not tokens_b:
-            return 0.0
-        intersection = len(tokens_a & tokens_b)
-        union = len(tokens_a | tokens_b)
-        return intersection / union
+        return self._jaccard_sets(self._tokens(text_a), self._tokens(text_b))
 
     def duplicate_check(self, content: str) -> Optional[Dict[str, Any]]:
         """
@@ -275,25 +295,73 @@ class MemoryStore:
         self.memories.clear()
         logger.info("MemoryStore reset: M_t <- empty-set for new rollout.")
 
+    # Per-process cache of parsed + embedded snapshot files, keyed by
+    # (path, mtime, size, model). The parallel rollouts of a task all load the same
+    # files, so only the first one pays for parsing and embedding.
+    _file_cache: Dict[Tuple, List[Tuple[str, str, Dict[str, Any], np.ndarray]]] = {}
+    _file_cache_lock = threading.Lock()
+    _FILE_CACHE_MAX = 4
+
+    def _embedded_file_items(self, file_path: str):
+        st = os.stat(file_path)
+        key = (os.path.abspath(file_path), st.st_mtime_ns, st.st_size,
+               getattr(self.embedder, "model_name", "?"))
+        with MemoryStore._file_cache_lock:
+            cached = MemoryStore._file_cache.get(key)
+            if cached is not None:
+                return cached
+            with open(file_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            rows = [(it.get("memory_id"), it.get("content", ""), it.get("metadata", {}) or {})
+                    for it in raw if it.get("content", "")]
+            embs = self.embedder.encode([c for _, c, _ in rows]) if rows else np.empty((0, 0))
+            entry = [(mid, c, md, embs[i]) for i, (mid, c, md) in enumerate(rows)]
+            if len(MemoryStore._file_cache) >= MemoryStore._FILE_CACHE_MAX:
+                MemoryStore._file_cache.pop(next(iter(MemoryStore._file_cache)))
+            MemoryStore._file_cache[key] = entry
+            return entry
+
     def load_memories_from_file(self, file_path: str) -> int:
         """
         Pre-loads existing procedural memory items from a saved json snapshot (e.g. agemem_store_latest.json).
+
+        Same result as calling add_memory() on each item in order (same ids, same
+        duplicate gate: cosine >= duplicate_threshold or Jaccard >= 0.70 against what
+        is already in the store), but embeddings are computed in one batch, cached
+        across rollouts, and the duplicate gate is vectorised.
         """
         if not os.path.exists(file_path):
             logger.warning(f"Memory file not found: {file_path}")
             return 0
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                items = json.load(f)
+            entries = self._embedded_file_items(file_path)
+            items = list(self.memories.values())
+            emb_rows = [it.embedding for it in items]
+            tok_rows = [self._tokens(it.content) for it in items]
+            emb_mat = np.array(emb_rows) if emb_rows else None
+            pending = []  # accepted in this call, not yet stacked into emb_mat
             count = 0
-            for item in items:
-                content = item.get("content", "")
-                metadata = item.get("metadata", {})
-                saved_id = item.get("memory_id", None)
-                if content:
-                    res = self.add_memory(content, metadata, memory_id=saved_id)
-                    if res.get("status") == "success":
-                        count += 1
+            for saved_id, content, metadata, emb in entries:
+                if saved_id and saved_id in self.memories:
+                    continue
+                cos_hit = False
+                if emb_mat is not None and float(np.max(emb_mat @ emb)) >= self.duplicate_threshold:
+                    cos_hit = True
+                if not cos_hit and pending:
+                    cos_hit = float(np.max(np.array(pending) @ emb)) >= self.duplicate_threshold
+                if cos_hit:
+                    continue
+                toks = self._tokens(content)
+                if any(self._jaccard_sets(toks, t) >= 0.70 for t in tok_rows):
+                    continue
+                memory_id = saved_id or f"mem_{uuid.uuid4().hex[:8]}"
+                self.memories[memory_id] = MemoryItem(
+                    memory_id=memory_id, content=content, metadata=dict(metadata),
+                    timestamp=time.time(), embedding=emb,
+                )
+                tok_rows.append(toks)
+                pending.append(emb)
+                count += 1
             logger.info(f"Loaded {count} initial memory entries from {file_path}")
             return count
         except Exception as e:

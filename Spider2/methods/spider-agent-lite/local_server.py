@@ -84,11 +84,17 @@ def _flush_vram():
 
 
 def load_model(model_path: str, lora_rank: int = 16, lora_alpha: int = 32,
-               resume_adapter: Optional[str] = None, lr: float = 1e-5):
+               resume_adapter: Optional[str] = None, lr: float = 1e-5,
+               dtype_name: str = "fp16"):
     global model, tokenizer, device, lora_config, optimizer
 
+    # bf16 has fp32's range: fp16 (max 65504) can overflow on Qwen's activation
+    # outliers, which showed up as huge, one-step KL values and a growing
+    # vLLM <-> trainer log-prob gap. vLLM serves this model in bf16 as well.
+    compute_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[dtype_name]
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    logger.info(f"Loading model from {model_path} on {device} (bitsandbytes nf4)")
+    logger.info(f"Loading model from {model_path} on {device} (bitsandbytes nf4, compute {dtype_name})")
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     if tokenizer.pad_token is None:
@@ -96,7 +102,7 @@ def load_model(model_path: str, lora_rank: int = 16, lora_alpha: int = 32,
 
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
-        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_compute_dtype=compute_dtype,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
     )
@@ -106,7 +112,7 @@ def load_model(model_path: str, lora_rank: int = 16, lora_alpha: int = 32,
         device_map="auto",
         trust_remote_code=True,
         quantization_config=bnb_config,
-        dtype=torch.float16,
+        dtype=compute_dtype,
     )
     model.config.use_cache = False
 
@@ -139,6 +145,52 @@ _TRUNCATION_MARK = "\n[... shortened for training ...]\n"
 # With beta == 0 the KL term has no gradient, so the reference (adapter-off)
 # pass is only run on every Nth step to keep KL visible as a health metric.
 KL_MONITOR_EVERY = 4
+# Token-level loss is summed over a step's tokens and divided by this constant
+# (Dr. GRPO): no 1/|o| length bias, and long steps don't get huge gradients.
+LOSS_TOKEN_NORM = 1024.0
+
+
+def token_policy_loss(new_tlp, old_tlp, advantage, clip_eps=0.2, dual_clip_c=0.0):
+    """Per-token PPO policy loss for one step (Dr. GRPO / DAPO style).
+
+    rho_t = exp(new_t - old_t) for each response token. With clip_eps > 0 the
+    surrogate is min(rho_t*A, clip(rho_t, 1-eps, 1+eps)*A). With dual_clip_c > 1
+    and A < 0 it is additionally floored at dual_clip_c*A, so a bad token whose
+    probability has grown far past the trust region stops dominating the update.
+
+    Returns (loss, stats). loss = -sum_t(surrogate_t) / LOSS_TOKEN_NORM.
+    """
+    n = min(len(new_tlp), len(old_tlp))
+    if n == 0:
+        zero = new_tlp.sum() * 0.0
+        return zero, {"tokens": 0, "ratio_sum": 0.0, "ratio_max": 0.0,
+                      "clipped": 0, "dual_clipped": 0, "neg_over_3x": 0}
+    log_ratio = new_tlp[:n] - old_tlp[:n].detach()
+    rho = torch.exp(log_ratio)
+    adv = torch.as_tensor(advantage, dtype=rho.dtype, device=rho.device)
+    surrogate = rho * adv
+    clipped = torch.zeros_like(rho, dtype=torch.bool)
+    dual_clipped = torch.zeros_like(rho, dtype=torch.bool)
+    if clip_eps > 0:
+        clipped_term = torch.clamp(rho, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+        clipped = clipped_term < surrogate
+        surrogate = torch.min(surrogate, clipped_term)
+        if dual_clip_c > 1.0 and advantage < 0:
+            floor = dual_clip_c * adv
+            dual_clipped = surrogate < floor
+            surrogate = torch.max(surrogate, floor)
+    loss = -surrogate.sum() / LOSS_TOKEN_NORM
+    with torch.no_grad():
+        stats = {
+            "tokens": n,
+            "ratio_sum": float(rho.sum()),
+            "ratio_max": float(rho.max()),
+            "clipped": int(clipped.sum()),
+            "dual_clipped": int(dual_clipped.sum()),
+            # Tokens dual-clip (c=3) would act on, counted even when it is off
+            "neg_over_3x": int((rho > 3.0).sum()) if advantage < 0 else 0,
+        }
+    return loss, stats
 
 
 def _truncate_messages(messages: List[Dict[str, str]], response_text: str,
@@ -259,6 +311,7 @@ def _run_training_job(job: Dict[str, Any]):
     experience = job["experience"]
     beta = job["beta"]
     clip_eps = job["clip_eps"]
+    dual_clip_c = job.get("dual_clip_c", 0.0)
     lr = job["learning_rate"]
     grad_accum = job["gradient_accumulation_steps"]
     max_seq_len = job["max_seq_len"]
@@ -266,7 +319,7 @@ def _run_training_job(job: Dict[str, Any]):
     total_steps = len(experience)
 
     try:
-        _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
+        _run_training_inner(job, experience, beta, clip_eps, dual_clip_c, lr, grad_accum,
                             max_seq_len, checkpoint_every, total_steps)
     except torch.cuda.OutOfMemoryError as e:
         logger.error(f"CUDA OOM during training: {e}")
@@ -287,7 +340,7 @@ def _run_training_job(job: Dict[str, Any]):
             job["error"] = str(e)
 
 
-def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
+def _run_training_inner(job, experience, beta, clip_eps, dual_clip_c, lr, grad_accum,
                         max_seq_len, checkpoint_every, total_steps):
     global _job_max_seq_tokens
     _job_max_seq_tokens = 0
@@ -299,7 +352,8 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         torch.cuda.reset_peak_memory_stats()
 
     logger.info(f"Training job {job['job_id']}: {total_steps} steps "
-                f"(beta={beta}, clip_eps={clip_eps}, lr={lr}, max_seq_len={max_seq_len})")
+                f"(beta={beta}, clip_eps={clip_eps}, dual_clip_c={dual_clip_c}, lr={lr}, "
+                f"max_seq_len={max_seq_len}, ratio=per-token)")
 
     with model_lock:
         # Phase 1: Compute old log-probs and ref log-probs (no grad, eval mode)
@@ -378,6 +432,10 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
         kl_steps = 0
         total_ratio = 0.0
         max_ratio = 0.0
+        total_tokens = 0
+        total_clipped = 0
+        total_dual_clipped = 0
+        total_neg_over_3x = 0
         steps_processed = 0
         steps_skipped_oom = 0
         steps_skipped_error = 0
@@ -403,19 +461,9 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 old_tlp = old_token_lps[i]
                 ref_tlp = ref_token_lps[i]
 
-                new_seq = new_tlp.sum()
-                old_seq = old_tlp.sum()
-                rho = torch.exp(new_seq - old_seq)
-
-                adv_tensor = torch.tensor(advantage, device=device, dtype=torch.float32)
-                if clip_eps > 0:
-                    # PPO surrogate: clipping only removes the gradient that would push
-                    # the ratio further past the trust region, never the pull back.
-                    rho_clipped = torch.clamp(rho, 1.0 - clip_eps, 1.0 + clip_eps)
-                    surrogate = torch.min(rho * adv_tensor, rho_clipped * adv_tensor)
-                else:
-                    rho_clipped = rho
-                    surrogate = rho * adv_tensor
+                policy_loss, tok_stats = token_policy_loss(
+                    new_tlp, old_tlp, advantage, clip_eps=clip_eps, dual_clip_c=dual_clip_c,
+                )
 
                 kl_measured = ref_tlp is not None and min(len(ref_tlp), len(new_tlp)) > 0
                 if kl_measured:
@@ -427,7 +475,7 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 else:
                     kl = torch.tensor(0.0, device=device)
 
-                loss = -surrogate + beta * kl
+                loss = policy_loss + beta * kl
 
                 scaled_loss = loss / grad_accum
                 scaled_loss.backward()
@@ -436,12 +484,15 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 if kl_measured:
                     total_kl += kl.item()
                     kl_steps += 1
-                rho_val = rho.item()
-                total_ratio += rho_val
-                max_ratio = max(max_ratio, rho_val)
+                total_tokens += tok_stats["tokens"]
+                total_ratio += tok_stats["ratio_sum"]
+                max_ratio = max(max_ratio, tok_stats["ratio_max"])
+                total_clipped += tok_stats["clipped"]
+                total_dual_clipped += tok_stats["dual_clipped"]
+                total_neg_over_3x += tok_stats["neg_over_3x"]
                 steps_processed += 1
 
-                del new_tlp, new_seq, old_seq, rho, rho_clipped, surrogate, kl, adv_tensor, loss, scaled_loss
+                del new_tlp, policy_loss, kl, loss, scaled_loss
 
             except torch.cuda.OutOfMemoryError:
                 logger.warning(f"OOM on training step {i}, skipping")
@@ -470,8 +521,11 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
                 logger.info(
                     f"Step {i+1}/{total_steps} | loss={avg_loss:.4f} | "
                     f"kl={total_kl/max(kl_steps, 1):.4f} | "
-                    f"mean_rho={total_ratio/steps_processed:.4f} | "
-                    f"max_rho={max_ratio:.4f}"
+                    f"mean_rho={total_ratio/max(total_tokens, 1):.4f} | "
+                    f"max_rho={max_ratio:.4f} | "
+                    f"clipped={total_clipped/max(total_tokens, 1):.2%} | "
+                    f"dual_clipped={total_dual_clipped/max(total_tokens, 1):.2%} | "
+                    f"neg_over_3x={total_neg_over_3x}"
                 )
 
                 # Periodic checkpoint
@@ -506,8 +560,14 @@ def _run_training_inner(job, experience, beta, clip_eps, lr, grad_accum,
     result = {
         "loss": total_loss / max(steps_processed, 1),
         "mean_kl": total_kl / max(kl_steps, 1),
-        "mean_ratio": total_ratio / max(steps_processed, 1),
+        "mean_ratio": total_ratio / max(total_tokens, 1),
         "max_ratio": max_ratio,
+        "ratio_level": "token",
+        "clip_frac": total_clipped / max(total_tokens, 1),
+        "dual_clip_frac": total_dual_clipped / max(total_tokens, 1),
+        "dual_clip_c": dual_clip_c,
+        "neg_over_3x_tokens": total_neg_over_3x,
+        "total_tokens": total_tokens,
         "steps_processed": steps_processed,
         "steps_skipped_oom": steps_skipped_oom,
         "steps_skipped_error": steps_skipped_error,
@@ -573,6 +633,7 @@ def train_endpoint():
         "experience": experience,
         "beta": data.get("beta", 0.1),
         "clip_eps": data.get("clip_eps", 0.0),
+        "dual_clip_c": data.get("dual_clip_c", 0.0),
         "learning_rate": data.get("learning_rate", 1e-5),
         "gradient_accumulation_steps": data.get("gradient_accumulation_steps", 4),
         "max_seq_len": data.get("max_seq_len", 32768),
@@ -708,11 +769,14 @@ if __name__ == "__main__":
     parser.add_argument("--resume_adapter", type=str, default=None,
                         help="Path to existing LoRA adapter to resume from")
     parser.add_argument("--learning_rate", type=float, default=1e-5)
+    parser.add_argument("--dtype", choices=["bf16", "fp16"], default="fp16",
+                        help="Compute dtype for the nf4 base model and LoRA (default fp16, matching the current training run; bf16 avoids fp16 overflow)")
     args = parser.parse_args()
 
     checkpoint_dir = args.checkpoint_dir
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     load_model(args.model_path, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha,
-               resume_adapter=args.resume_adapter, lr=args.learning_rate)
+               resume_adapter=args.resume_adapter, lr=args.learning_rate,
+               dtype_name=args.dtype)
     app.run(host=args.host, port=args.port, threaded=True)

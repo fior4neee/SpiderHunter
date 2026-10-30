@@ -103,6 +103,51 @@ def all_rollouts_failed(eval_results) -> bool:
     return bool(results) and all(float(e.get("exec_acc", 0.0)) < 1.0 for e in results)
 
 
+INHERITED_DONE_FILE = "inherited_done_tasks.json"
+REMOTE_CHECKPOINT_DIR = "/workspace/checkpoints"
+
+
+def done_tasks_in(run_dirs):
+    """Task ids finished in these run folders: every <task>_agemem_grpo.json, plus the
+    tasks each folder inherited from earlier runs (inherited_done_tasks.json)."""
+    done = set()
+    for d in run_dirs:
+        done |= {f[: -len("_agemem_grpo.json")] for f in os.listdir(d)
+                 if f.endswith("_agemem_grpo.json")}
+        inherited = os.path.join(d, INHERITED_DONE_FILE)
+        if os.path.exists(inherited):
+            with open(inherited, encoding="utf-8") as f:
+                done |= set(json.load(f))
+    return done
+
+
+def filter_done_tasks(tasks, run_dirs):
+    """Drop tasks already finished in run_dirs (or in the runs they continued)."""
+    done = done_tasks_in(run_dirs)
+    return [t for t in tasks if t.get("instance_id") not in done]
+
+
+def latest_adapter_in(run_dir):
+    """Name of the newest adapter a run folder produced (highest step_N), read from
+    the model_used field of its task results. A resume_ prefix is stripped."""
+    best = None
+    for f in os.listdir(run_dir):
+        if not f.endswith("_agemem_grpo.json"):
+            continue
+        try:
+            with open(os.path.join(run_dir, f), encoding="utf-8") as fh:
+                used = json.load(fh).get("model_used") or ""
+        except (OSError, ValueError):
+            continue
+        name = used.split("/", 1)[-1]
+        if name.startswith("resume_"):
+            name = name[len("resume_"):]
+        m = re.match(r"^step_(\d+)_", name)
+        if m and (best is None or int(m.group(1)) > best[0]):
+            best = (int(m.group(1)), name)
+    return best[1] if best else None
+
+
 def all_rollouts_correct(eval_results) -> bool:
     """True when every rollout matched the gold answer (exec_acc == 1 for all)."""
     results = [e for e in eval_results if e is not None]
@@ -302,8 +347,15 @@ class ServerManager:
             if not self._start_vllm():
                 return False
 
+        self.trainer_was_running = trainer_ok
         if trainer_ok:
             logger.info("Trainer server already healthy")
+            if not self.resume_adapter:
+                logger.warning(
+                    "The trainer was already running, so it keeps whatever adapter it holds "
+                    "in memory while vLLM starts on the base model. For a fresh run, stop it "
+                    "first (pkill -f local_server.py on the instance)."
+                )
         else:
             logger.info("Starting trainer server on GPU 1...")
             if not self._start_trainer():
@@ -848,6 +900,8 @@ def run_grpo_training_loop(
     train_on_all_failed: bool = False,
     train_on_all_correct: bool = False,
     adv_norm: str = "none",
+    dual_clip_c: float = 0.0,
+    step_offset: int = 0,
 ):
     s1_steps = max_stage1_steps if max_stage1_steps is not None else 30
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
@@ -867,7 +921,7 @@ def run_grpo_training_loop(
     if train:
         training_client = GRPOTrainingClient()
         logger.info(f"GRPO training ENABLED: lr={learning_rate}, beta={beta}, "
-                     f"clip_eps={clip_eps}, adv_norm={adv_norm}"
+                     f"clip_eps={clip_eps}, dual_clip_c={dual_clip_c or 'off'}, adv_norm={adv_norm}"
                      + (f", sigma_floor={sigma_floor}" if adv_norm == "std" else "")
                      + f", skip all-failed={not train_on_all_failed}, "
                      f"skip all-correct={not train_on_all_correct}")
@@ -877,7 +931,9 @@ def run_grpo_training_loop(
     final_model_policy_file = os.path.join(output_dir, "final_trained_model_policy.json")
 
     start_task_idx = 0
-    training_stats = {"completed_tasks": [], "task_rewards": {}, "global_step": 0}
+    # step_offset = tasks finished in earlier runs (--skip_done_in), so adapter
+    # names count tasks across runs: a resumed run continues at step_{offset+1}.
+    training_stats = {"completed_tasks": [], "task_rewards": {}, "global_step": step_offset}
     batch_data = []
 
     if resume and os.path.exists(checkpoint_file):
@@ -900,6 +956,29 @@ def run_grpo_training_loop(
     # Track current vLLM model name (base or adapter)
     current_vllm_model = f"vllm/{base_model_name}" if server_manager else model
     previous_adapter_name = None
+
+    # With --resume_adapter, rollouts must come from the same adapter the trainer
+    # holds, not the base model. Export the trainer's adapter (patched for vLLM),
+    # load it into vLLM and verify it before the first task. Fail closed.
+    if server_manager and server_manager.resume_adapter:
+        resume_client = training_client or GRPOTrainingClient()
+        resume_name = "resume_" + os.path.basename(server_manager.resume_adapter.rstrip("/"))
+        try:
+            if getattr(server_manager, "trainer_was_running", False):
+                # A trainer that was already up did not start from --resume_adapter
+                resume_client.load_checkpoint(path=server_manager.resume_adapter)
+            save_result = resume_client.save_checkpoint(name=resume_name, patch_for_vllm=True)
+            if not server_manager.load_adapter_into_vllm(resume_name, save_result["patched_path"]):
+                raise RuntimeError("load_adapter_into_vllm returned False")
+            if not server_manager.verify_adapter_active(resume_name):
+                raise RuntimeError("adapter outputs identical to base model")
+        except Exception as e:
+            logger.error(f"Could not serve resumed adapter {server_manager.resume_adapter} "
+                         f"in vLLM ({e}). Aborting rather than sampling from the base model.")
+            return
+        current_vllm_model = f"vllm/{resume_name}"
+        previous_adapter_name = resume_name
+        logger.info(f"Resumed adapter is live: rollouts will use {current_vllm_model}")
     consecutive_handoff_failures = 0
     distractor_gen = DistractorGenerator()
 
@@ -1056,6 +1135,7 @@ def run_grpo_training_loop(
                         experience_buffer=experience_buffer,
                         beta=beta,
                         clip_eps=clip_eps,
+                        dual_clip_c=dual_clip_c,
                         learning_rate=learning_rate,
                         gradient_accumulation_steps=gradient_accumulation_steps,
                         max_seq_len=max_seq_len,
@@ -1068,6 +1148,10 @@ def run_grpo_training_loop(
                                     f"kl={train_result.get('mean_kl', 'N/A')}, "
                                     f"mean_rho={train_result.get('mean_ratio', 'N/A')}, "
                                     f"max_rho={train_result.get('max_ratio', 'N/A')}, "
+                                    f"clip_frac={train_result.get('clip_frac', 'N/A')}, "
+                                    f"dual_clip_frac={train_result.get('dual_clip_frac', 'N/A')}, "
+                                    f"neg_over_3x={train_result.get('neg_over_3x_tokens', 'N/A')}/"
+                                    f"{train_result.get('total_tokens', 'N/A')} tokens, "
                                     f"vllm_gap={train_result.get('vllm_logprob_gap_mean', 'N/A')}")
                 except Exception as e:
                     logger.error(f"GRPO training request failed: {e}")
@@ -1238,6 +1322,9 @@ def main():
     parser.add_argument("--beta", type=float, default=0.0,
                         help="KL penalty weight. 0 = no KL term (KL is still sampled "
                              "on every 4th step and logged as a health metric)")
+    parser.add_argument("--dual_clip_c", type=float, default=0.0,
+                        help="Dual-clip PPO: for negative-advantage tokens, floor the "
+                             "objective at c*A (typical c=3). 0 = off")
     parser.add_argument("--adv_norm", choices=["none", "std"], default="none",
                         help="'none' = Dr. GRPO advantages (R - mean); "
                              "'std' = divide by group std (old behaviour)")
@@ -1279,6 +1366,13 @@ def main():
     parser.add_argument("--keep_local_adapters_every", type=int, default=10,
                         help="On the laptop keep every Nth step's adapter plus the newest; "
                              "others pulled by this run are deleted (0 = keep all)")
+    parser.add_argument("--continue_from", type=str, default=None,
+                        help="Continue after an earlier run folder: skips every task it (and "
+                             "the runs it continued) finished, resumes from its newest adapter "
+                             "and loads its memory store, unless those are given explicitly")
+    parser.add_argument("--skip_done_in", action="append", default=[],
+                        help="Skip tasks that already have <task>_agemem_grpo.json in this "
+                             "run folder (repeatable), to continue after an earlier run")
     parser.add_argument("--resume_adapter", type=str, default=None,
                         help="Path to existing adapter on remote for trainer resume")
 
@@ -1335,6 +1429,37 @@ def main():
         task_ids = [tid.strip() for tid in args.task_id.split(",")]
         tasks = [t for t in tasks if t.get("instance_id") in task_ids]
 
+    if args.continue_from:
+        cf = args.continue_from.rstrip("/")
+        if not os.path.isdir(cf):
+            parser.error(f"--continue_from: not a folder: {cf}")
+        args.skip_done_in = [cf] + list(args.skip_done_in)
+        if not args.initial_memory_store:
+            store = os.path.join(cf, "agemem_store_latest.json")
+            if os.path.exists(store):
+                args.initial_memory_store = store
+        if not args.resume_adapter:
+            name = latest_adapter_in(cf)
+            if name is None:
+                parser.error(f"--continue_from: no trained adapter found in {cf}; "
+                             f"pass --resume_adapter explicitly")
+            args.resume_adapter = f"{REMOTE_CHECKPOINT_DIR}/{name}"
+        logger.info(f"--continue_from {cf}: resume_adapter={args.resume_adapter}, "
+                    f"initial_memory_store={args.initial_memory_store}")
+
+    step_offset = 0
+    inherited_done = set()
+    if args.skip_done_in:
+        for d in args.skip_done_in:
+            if not os.path.isdir(d):
+                parser.error(f"--skip_done_in: not a folder: {d}")
+        before = len(tasks)
+        inherited_done = done_tasks_in(args.skip_done_in)
+        tasks = filter_done_tasks(tasks, args.skip_done_in)
+        step_offset = before - len(tasks)
+        logger.info(f"--skip_done_in: skipped {before - len(tasks)} finished task(s), "
+                    f"{len(tasks)} left; adapter names continue from step_{step_offset + 1}")
+
     if args.max_tasks and args.max_tasks > 0:
         tasks = tasks[:args.max_tasks]
 
@@ -1354,6 +1479,12 @@ def main():
     run_output_dir = os.path.join(root_output_dir, run_folder_name)
 
     logger.info(f"Loaded {len(tasks)} task(s). Output: {run_output_dir}")
+    if inherited_done:
+        # Record everything finished before this run, so a later --continue_from
+        # this folder alone skips the whole history.
+        os.makedirs(run_output_dir, exist_ok=True)
+        with open(os.path.join(run_output_dir, INHERITED_DONE_FILE), "w", encoding="utf-8") as f:
+            json.dump(sorted(inherited_done), f)
 
     source_data_dir = os.path.abspath("./examples")
 
@@ -1408,7 +1539,9 @@ def main():
         max_train_steps=args.max_train_steps,
         train_on_all_failed=args.train_on_all_failed,
         train_on_all_correct=args.train_on_all_correct,
+        step_offset=step_offset,
         adv_norm=args.adv_norm,
+        dual_clip_c=args.dual_clip_c,
         base_model_name=base_model_name,
     )
 
