@@ -128,11 +128,23 @@ print("Hello, world!")
             filepath = matches[-1][0].strip()
             code = matches[-1][2].strip()
             return cls(code=code, filepath=remove_quote(filepath))
+        # Also accept the format the model learned to copy from its own history
+        # (an old duplicate __repr__ printed CreateFile like this), with either fence:
+        #   CreateFile(filepath='x':        CreateFile(filepath='x':
+        #   '''                             ```
+        #   code                            code
+        #   ''')                            ```
+        #                                   )
+        matches = re.findall(
+            r"CreateFile\(filepath=(['\"])(.*?)\1\s*\)?\s*:?\s*('''|```)[ \t]*(?:\w+)?[ \t]*\r?\n(.*)\r?\n[ \t]*\3\s*\)?",
+            text, flags=re.DOTALL,
+        )
+        if matches:
+            filepath = matches[-1][1].strip()
+            code = matches[-1][3].strip()
+            return cls(code=code, filepath=filepath)
         return None
-    
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(filepath='{self.filepath}':\n'''\n{self.code}\n''')"
-       
+
 @dataclass
 class EditFile(Action):
     action_type: str = field(default="edit_file",init=False,repr=False,metadata={"help": 'type of action, c.f., "edit_file"'})

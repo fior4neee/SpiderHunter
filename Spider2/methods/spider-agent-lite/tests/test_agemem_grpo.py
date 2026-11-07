@@ -11,7 +11,11 @@ import math
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+
+import numpy as np
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1881,20 +1885,20 @@ class TestFastMemoryLoad(unittest.TestCase):
         emb = self._embedder()
         slow, fast = MemoryStore(embedder=emb), MemoryStore(embedder=emb)
         for st in (slow, fast):
-            for c in preexisting:
-                st.add_memory(c)
+            for i, c in enumerate(preexisting):
+                st.add_memory(c, memory_id=f"pre{i}")
         self._slow_load(slow, items)
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump(items, f)
         try:
             fast.load_memories_from_file(f.name)
             fast2 = MemoryStore(embedder=emb)          # second load hits the cache
-            for c in preexisting:
-                fast2.add_memory(c)
+            for i, c in enumerate(preexisting):
+                fast2.add_memory(c, memory_id=f"pre{i}")
             fast2.load_memories_from_file(f.name)
         finally:
             os.unlink(f.name)
-        self.assertEqual(list(slow.memories), [k for k in fast.memories if k in slow.memories or True])
+        self.assertEqual(list(slow.memories), list(fast.memories))   # same ids, same order
         self.assertEqual(set(slow.memories), set(fast.memories))
         self.assertEqual(set(fast.memories), set(fast2.memories))
 
@@ -1917,6 +1921,186 @@ class TestFastMemoryLoad(unittest.TestCase):
         with open(path) as f:
             items = json.load(f)
         self._check(items[:300])
+
+
+class TestSharedMemoryBank(unittest.TestCase):
+    """load_memory_files: same bank as two sequential loads, built once per task,
+    each rollout gets an independent copy; encode_cached gives the same vectors."""
+
+    def setUp(self):
+        from spider_agent.agent.memory import MemoryStore, Embedder
+        MemoryStore._bank_cache.clear()
+        MemoryStore._file_cache.clear()
+        Embedder._text_cache.clear()
+        self.tmp = tempfile.mkdtemp()
+
+    def _embedder(self):
+        from spider_agent.agent.memory import Embedder
+        e = Embedder.__new__(Embedder)
+        e.model_name, e.model, e._encode_lock = "fallback-test", None, None
+        return e
+
+    def _write(self, name, items):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            json.dump(items, f)
+        return p
+
+    def _old(self, emb, paths):
+        from spider_agent.agent.memory import MemoryStore
+        s = MemoryStore(embedder=emb)
+        return s, [s.load_memories_from_file(p) for p in paths]
+
+    def _same(self, a, b):
+        self.assertEqual(list(a.memories), list(b.memories))
+        for k in a.memories:
+            self.assertEqual(a.memories[k].content, b.memories[k].content)
+            self.assertEqual(a.memories[k].metadata, b.memories[k].metadata)
+            np.testing.assert_array_equal(a.memories[k].embedding, b.memories[k].embedding)
+
+    def _files(self):
+        base = [{"memory_id": f"b{i}", "content": f"base tip {i} about joining table{i} on key{i}",
+                 "metadata": {"tags": ["base", str(i)]}} for i in range(40)]
+        base.append({"memory_id": "bdup", "content": "base tip 3 about joining table3 on key3"})
+        run = base[:30] + [
+            {"memory_id": "n1", "content": "new tip: use SAFE_CAST before dividing revenue columns"},
+            {"memory_id": "n2", "content": "base tip 5 about joining table5 on key5"},  # dup of b5
+            {"memory_id": "n3", "content": "new tip: dates in ga4 events_ are strings YYYYMMDD"},
+        ]
+        return self._write("base.json", base), self._write("run.json", run)
+
+    def test_matches_two_sequential_loads(self):
+        from spider_agent.agent.memory import MemoryStore
+        emb = self._embedder()
+        base, run = self._files()
+        old, old_counts = self._old(emb, [base, run])
+        for _ in range(3):                      # first builds, later ones reuse the shared bank
+            new = MemoryStore(embedder=emb)
+            self.assertEqual(new.load_memory_files([base, run]), old_counts)
+            self._same(old, new)
+
+    def test_run_file_changes_between_tasks(self):
+        from spider_agent.agent.memory import MemoryStore
+        emb = self._embedder()
+        base, run = self._files()
+        MemoryStore(embedder=emb).load_memory_files([base, run])
+        with open(run) as f:
+            items = json.load(f)
+        items.append({"memory_id": "n4", "content": "new tip: QUALIFY ROW_NUMBER() for top-1 per group"})
+        time.sleep(0.01)
+        run = self._write("run.json", items)
+        calls = []
+        orig = MemoryStore.load_memories_from_file
+        def counting(self_, p):
+            calls.append(os.path.basename(p))
+            return orig(self_, p)
+        with patch.object(MemoryStore, "load_memories_from_file", counting):
+            new = MemoryStore(embedder=emb)
+            counts = new.load_memory_files([base, run])
+        self.assertEqual(calls, ["run.json"])   # unchanged base bank is reused, not reloaded
+        old, old_counts = self._old(emb, [base, run])
+        self.assertEqual(counts, old_counts)
+        self._same(old, new)
+
+    def test_rollout_copies_are_independent(self):
+        from spider_agent.agent.memory import MemoryStore
+        emb = self._embedder()
+        base, run = self._files()
+        r1, r2 = MemoryStore(embedder=emb), MemoryStore(embedder=emb)
+        r1.load_memory_files([base, run]); r2.load_memory_files([base, run])
+        r1.update_memory("b0", "rewritten tip about table0")
+        r1.delete_memory("b1")
+        r1.memories["b2"].metadata["tags"].append("edited")
+        self.assertEqual(r1.add_memory("rollout-only tip: cast timestamps to DATE first")["status"], "success")
+        self.assertTrue(r2.memories["b0"].content.startswith("base tip 0"))
+        self.assertIn("b1", r2.memories)
+        self.assertNotIn("edited", r2.memories["b2"].metadata["tags"])
+        self.assertEqual(len(r2.memories), len(r1.memories))   # r1: -1 deleted +1 added
+        r3 = MemoryStore(embedder=emb)
+        r3.load_memory_files([base, run])
+        self._same(r2, r3)                       # the shared bank was not touched
+
+    def test_memory_tools_work_on_loaded_bank(self):
+        from spider_agent.agent.memory import MemoryStore
+        emb = self._embedder()
+        base, run = self._files()
+        s = MemoryStore(embedder=emb)
+        s.load_memory_files([base, run])
+        self.assertEqual(s.add_memory("base tip 7 about joining table7 on key7")["status"], "duplicate")
+        self.assertEqual(s.update_memory("b7", "tip 7 now says use LEFT JOIN")["status"], "success")
+        self.assertEqual(s.memories["b7"].content, "tip 7 now says use LEFT JOIN")
+        self.assertEqual(s.delete_memory("b7")["status"], "success")
+        self.assertNotIn("b7", s.memories)
+        hits = s.retrieve_memory("SAFE_CAST revenue", top_k=3)
+        self.assertEqual(hits[0]["memory_id"], "n1")
+
+    def test_missing_files_and_nonempty_store(self):
+        from spider_agent.agent.memory import MemoryStore
+        emb = self._embedder()
+        base, run = self._files()
+        self.assertEqual(MemoryStore(embedder=emb).load_memory_files([os.path.join(self.tmp, "none.json")]), [])
+        s = MemoryStore(embedder=emb)
+        s.add_memory("pre-existing tip", memory_id="pre")
+        counts = s.load_memory_files([base, run])
+        o = MemoryStore(embedder=emb); o.add_memory("pre-existing tip", memory_id="pre")
+        self.assertEqual(counts, [o.load_memories_from_file(base), o.load_memories_from_file(run)])
+        self._same(o, s)
+
+    def test_encode_cached_same_vectors_and_saved_cache(self):
+        from spider_agent.agent.memory import Embedder
+        calls = []
+
+        class FakeModel:
+            def encode(self, texts, **kw):
+                calls.append(list(texts))
+                return np.array([[float(len(t)), float(sum(map(ord, t)) % 97), 1.0] for t in texts],
+                                dtype=np.float32)
+
+            def get_sentence_embedding_dimension(self):
+                return 3
+
+        e = Embedder.__new__(Embedder)
+        e.model_name, e.model, e._encode_lock = "fake", FakeModel(), threading.Lock()
+        texts = ["alpha", "beta", "alpha", "gamma"]
+        v1 = e.encode_cached(texts)
+        np.testing.assert_array_equal(v1, e.encode(texts))
+        n_model_calls = len(calls)
+        v2 = e.encode_cached(["gamma", "beta"])
+        self.assertEqual(len(calls), n_model_calls)            # nothing re-embedded
+        np.testing.assert_array_equal(v2, v1[[3, 1]])
+        path = os.path.join(self.tmp, "cache.npz")
+        self.assertEqual(Embedder.save_text_cache(path, "fake"), 3)
+        Embedder._text_cache.clear()
+        self.assertEqual(Embedder.load_text_cache(path, "fake"), 3)
+        np.testing.assert_array_equal(e.encode_cached(texts), v1)
+        self.assertEqual(len(calls), n_model_calls)            # served from the saved cache
+
+
+class TestSlimBatchData(unittest.TestCase):
+    """Trimming batch_data must not change the end-of-run J(theta) report."""
+
+    def test_report_identical_after_slimming(self):
+        from run_agemem_training import slim_processed_group
+        import random
+        rng = random.Random(0)
+        pg, old, new = [], [], []
+        for k in range(8):
+            T = rng.randint(1, 6)
+            steps = [{"advantage_A_t": rng.uniform(-1, 1), "prompt": "x" * 5000,
+                      "response": "y" * 5000, "observation": "z" * 5000} for _ in range(T)]
+            pg.append((rng.uniform(-1, 1), rng.uniform(-1, 1), steps))
+            old.append([rng.uniform(-3, 0) for _ in range(T)])
+            new.append([o + rng.uniform(-0.2, 0.2) for o in old[-1]])
+        full = [{"instance_id": "t", "processed_group": pg, "old_log_probs": old,
+                 "new_log_probs": new, "ref_log_probs": old}]
+        slim = [dict(full[0], processed_group=slim_processed_group(pg))]
+        eng = StepwiseGRPO(clip_eps=0.2)
+        j1, s1 = eng.compute_batch_objective(full)
+        j2, s2 = eng.compute_batch_objective(slim)
+        self.assertEqual(j1, j2)
+        self.assertEqual(json.dumps(s1, sort_keys=True), json.dumps(s2, sort_keys=True))
+        self.assertLess(len(json.dumps(slim[0]["processed_group"])),
+                        len(json.dumps(pg)) / 50)
 
 
 if __name__ == "__main__":

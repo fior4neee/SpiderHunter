@@ -1,8 +1,11 @@
 import os
+import copy
 import json
 import uuid
 import time
+import hashlib
 import threading
+from collections import OrderedDict
 # pyrefly: ignore [missing-import]
 import numpy as np
 import logging
@@ -75,6 +78,75 @@ class Embedder:
                 vec = vec / norm
             embeddings.append(vec)
         return np.array(embeddings, dtype=np.float32)
+
+    # ---- Per-text embedding cache ------------------------------------------------
+    # A memory's embedding depends only on its own text and the model, so it is
+    # computed once and reused (embedding one text alone or in a batch gives the
+    # same vector to ~1e-7). Shared by every Embedder in the process and saved to
+    # disk so a restarted run does not re-embed the whole memory bank.
+    _text_cache: Dict[str, Dict[str, np.ndarray]] = {}
+    _text_cache_lock = threading.Lock()
+
+    @staticmethod
+    def _text_key(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _model_dim(self) -> Optional[int]:
+        try:
+            return int(self.model.get_sentence_embedding_dimension())
+        except Exception:
+            return None
+
+    def encode_cached(self, texts: List[str]) -> np.ndarray:
+        """encode(), but each distinct text is embedded at most once per model."""
+        if not texts or self.model is None:
+            return self.encode(texts)
+        keys = [self._text_key(t) for t in texts]
+        with Embedder._text_cache_lock:
+            cache = Embedder._text_cache.setdefault(self.model_name, {})
+            missing = {}
+            for k, t in zip(keys, texts):
+                if k not in cache and k not in missing:
+                    missing[k] = t
+        if missing:
+            vecs = self.encode(list(missing.values()))
+            dim = self._model_dim()
+            if dim is not None and vecs.ndim == 2 and vecs.shape[1] != dim:
+                # encode() fell back to the term-frequency vectors: don't cache those
+                return self.encode(texts)
+            with Embedder._text_cache_lock:
+                for k, v in zip(missing.keys(), vecs):
+                    cache[k] = v
+        with Embedder._text_cache_lock:
+            return np.stack([cache[k] for k in keys])
+
+    @classmethod
+    def load_text_cache(cls, path: str, model_name: str = "all-mpnet-base-v2") -> int:
+        if not path or not os.path.exists(path):
+            return 0
+        try:
+            data = np.load(path, allow_pickle=False)
+            keys, vecs = data["keys"], data["vecs"]
+            with cls._text_cache_lock:
+                cache = cls._text_cache.setdefault(model_name, {})
+                for k, v in zip(keys, vecs):
+                    cache.setdefault(str(k), v)
+            logger.info(f"Loaded {len(keys)} cached memory embeddings from {path}")
+            return len(keys)
+        except Exception as e:
+            logger.warning(f"Could not read embedding cache {path}: {e}")
+            return 0
+
+    @classmethod
+    def save_text_cache(cls, path: str, model_name: str = "all-mpnet-base-v2") -> int:
+        with cls._text_cache_lock:
+            cache = dict(cls._text_cache.get(model_name, {}))
+        if not path or not cache:
+            return 0
+        tmp = path + ".tmp.npz"
+        np.savez(tmp, keys=np.array(list(cache.keys())), vecs=np.stack(list(cache.values())))
+        os.replace(tmp, path)
+        return len(cache)
 
 
 @dataclass
@@ -314,7 +386,9 @@ class MemoryStore:
                 raw = json.load(f)
             rows = [(it.get("memory_id"), it.get("content", ""), it.get("metadata", {}) or {})
                     for it in raw if it.get("content", "")]
-            embs = self.embedder.encode([c for _, c, _ in rows]) if rows else np.empty((0, 0))
+            texts = [c for _, c, _ in rows]
+            enc = getattr(self.embedder, "encode_cached", self.embedder.encode)
+            embs = enc(texts) if rows else np.empty((0, 0))
             entry = [(mid, c, md, embs[i]) for i, (mid, c, md) in enumerate(rows)]
             if len(MemoryStore._file_cache) >= MemoryStore._FILE_CACHE_MAX:
                 MemoryStore._file_cache.pop(next(iter(MemoryStore._file_cache)))
@@ -367,6 +441,76 @@ class MemoryStore:
         except Exception as e:
             logger.error(f"Failed to load initial memory store from {file_path}: {e}")
             return 0
+
+    # ---- Shared starting bank -----------------------------------------------------
+    # The K rollouts of a task all start from the same files, so the loaded and
+    # duplicate-checked bank is built once and each rollout gets its own copy.
+    # Results are kept per prefix of the file list: the old run's bank never
+    # changes, so later tasks only check this run's new memories against it.
+    _bank_cache: "OrderedDict[Tuple, Tuple[List[MemoryItem], List[int]]]" = OrderedDict()
+    _bank_lock = threading.Lock()
+    _BANK_CACHE_MAX = 4
+
+    def _file_key(self, path: str) -> Tuple:
+        st = os.stat(path)
+        return (os.path.abspath(path), st.st_mtime_ns, st.st_size,
+                getattr(self.embedder, "model_name", "?"), self.duplicate_threshold)
+
+    @staticmethod
+    def _copy_items(items: List[MemoryItem]) -> List[MemoryItem]:
+        # Embedding arrays are never modified in place (update_memory assigns a new
+        # one), so they can be shared; everything else is copied.
+        return [MemoryItem(memory_id=it.memory_id, content=it.content,
+                           metadata=copy.deepcopy(it.metadata), timestamp=it.timestamp,
+                           embedding=it.embedding) for it in items]
+
+    @classmethod
+    def _bank_put(cls, key: Tuple, items: List[MemoryItem], counts: List[int]):
+        cls._bank_cache[key] = (cls._copy_items(items), list(counts))
+        cls._bank_cache.move_to_end(key)
+        while len(cls._bank_cache) > cls._BANK_CACHE_MAX:
+            cls._bank_cache.popitem(last=False)
+
+    def load_memory_files(self, paths: List[str]) -> List[int]:
+        """
+        Same result as calling load_memories_from_file(p) for each path in order,
+        starting from an empty store; returns the count loaded from each file.
+        """
+        paths = [p for p in paths if p and os.path.exists(p)]
+        if not paths:
+            return []
+        if self.memories:
+            return [self.load_memories_from_file(p) for p in paths]
+        try:
+            keys = tuple(self._file_key(p) for p in paths)
+        except OSError:
+            return [self.load_memories_from_file(p) for p in paths]
+        with MemoryStore._bank_lock:
+            hit = MemoryStore._bank_cache.get(keys)
+            if hit is not None:
+                MemoryStore._bank_cache.move_to_end(keys)
+                items, counts = hit
+            else:
+                start, counts, n = [], [], 0
+                for i in range(len(keys) - 1, 0, -1):
+                    pre = MemoryStore._bank_cache.get(keys[:i])
+                    if pre is not None:
+                        MemoryStore._bank_cache.move_to_end(keys[:i])
+                        start, counts, n = pre[0], list(pre[1]), i
+                        break
+                tmp = MemoryStore(embedder=self.embedder, duplicate_threshold=self.duplicate_threshold)
+                tmp.memories = {it.memory_id: it for it in self._copy_items(start)}
+                for i in range(n, len(paths)):
+                    counts.append(tmp.load_memories_from_file(paths[i]))
+                    MemoryStore._bank_put(keys[:i + 1], list(tmp.memories.values()), counts)
+                items = list(tmp.memories.values())
+        now = time.time()
+        for it in self._copy_items(items):
+            it.timestamp = now
+            self.memories[it.memory_id] = it
+        for p, c in zip(paths, counts):
+            logger.info(f"Loaded {c} initial memory entries from {p}")
+        return list(counts)
 
 
 class ContextManager:

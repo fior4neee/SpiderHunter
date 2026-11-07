@@ -28,6 +28,9 @@ from spider_agent.training.distractor_gen import DistractorGenerator
 from spider_agent.training.grpo import StepwiseGRPO, CompositeRewardCalculator
 from spider_agent.training.grpo_trainer import GRPOTrainingClient
 from spider_agent.agent.action import get_memory_tools_json_schemas
+from spider_agent.agent.memory import Embedder
+
+EMBEDDING_CACHE_NAME = "memory_embedding_cache_all-mpnet-base-v2.npz"
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 
 os.makedirs("logs", exist_ok=True)
@@ -95,6 +98,15 @@ MEMORY_TOOL_ACTIONS = (
     "Summary_context", "Filter_context",
 )
 _MEMORY_ACTION_RE = re.compile(r"^(?:%s)\b" % "|".join(MEMORY_TOOL_ACTIONS))
+
+
+def slim_processed_group(processed_group):
+    """(reward, advantage, steps) per rollout, with each step cut down to its
+    advantage — all that compute_batch_objective reads."""
+    return [
+        (r_k, A_T, [{"advantage_A_t": s["advantage_A_t"]} for s in steps])
+        for r_k, A_T, steps in processed_group
+    ]
 
 
 def all_rollouts_failed(eval_results) -> bool:
@@ -802,15 +814,12 @@ def _run_single_rollout(
 
     agent = AgeMemAgent(model=model, max_tokens=16384, temperature=temperature)
 
-    has_loaded_memories = False
-    if initial_memory_store and os.path.exists(initial_memory_store):
-        loaded_cnt = agent.memory_store.load_memories_from_file(initial_memory_store)
-        if loaded_cnt > 0:
-            has_loaded_memories = True
-    if os.path.exists(memory_store_file):
-        loaded_cnt = agent.memory_store.load_memories_from_file(memory_store_file)
-        if loaded_cnt > 0:
-            has_loaded_memories = True
+    # Same as loading initial_memory_store then memory_store_file into this rollout's
+    # empty store, but the bank is built once per task and copied to each rollout.
+    loaded_counts = agent.memory_store.load_memory_files(
+        [p for p in (initial_memory_store, memory_store_file) if p]
+    )
+    has_loaded_memories = any(c > 0 for c in loaded_counts)
 
     # Snapshot of the store this rollout starts from, so the reward can score only
     # the memories the rollout itself adds or maintains.
@@ -928,6 +937,11 @@ def run_grpo_training_loop(
 
     checkpoint_file = os.path.join(output_dir, "checkpoint_latest.json")
     memory_store_file = os.path.join(output_dir, "agemem_store_latest.json")
+    # Memory embeddings by text, shared by every run under the output root, so a
+    # resumed run does not re-embed the whole bank. Safe to delete: it is rebuilt.
+    embedding_cache_file = os.path.join(os.path.dirname(os.path.abspath(output_dir)),
+                                        EMBEDDING_CACHE_NAME)
+    Embedder.load_text_cache(embedding_cache_file)
     final_model_policy_file = os.path.join(output_dir, "final_trained_model_policy.json")
 
     start_task_idx = 0
@@ -1057,9 +1071,12 @@ def run_grpo_training_loop(
         # Compute Group Relative Advantages
         processed_group, group_skipped = grpo_engine.compute_group_advantages(group_trajectories, eval_results)
 
+        # Keep only the numbers the end-of-run J(θ) report reads. The full
+        # steps (prompts, responses) are hundreds of MB per task and used to
+        # pile up here until the laptop ran out of RAM.
         batch_data.append({
             "instance_id": instance_id,
-            "processed_group": processed_group,
+            "processed_group": slim_processed_group(processed_group),
             "old_log_probs": copy.deepcopy(old_log_probs),
             "new_log_probs": copy.deepcopy(new_log_probs),
             "ref_log_probs": copy.deepcopy(old_log_probs),
@@ -1256,6 +1273,11 @@ def run_grpo_training_loop(
                 unique_mems[m.get("memory_id", str(len(unique_mems)))] = m
             with open(memory_store_file, "w", encoding="utf-8") as f:
                 json.dump(list(unique_mems.values()), f, indent=2)
+        try:
+            n_cached = Embedder.save_text_cache(embedding_cache_file)
+            logger.info(f"Embedding cache: {n_cached} memory texts saved to {embedding_cache_file}")
+        except Exception as e:
+            logger.warning(f"Could not save embedding cache: {e}")
 
         logger.info(f"Saved: {out_path}")
 
