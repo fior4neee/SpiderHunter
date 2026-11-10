@@ -1,4 +1,5 @@
 import re
+import time
 import json
 import logging
 import random
@@ -78,9 +79,20 @@ class PythonController:
         command = f'echo """{code}""" > {temp_file_path} && python3 {temp_file_path}'
         return self.execute_command(command)
     
+    # Hard limit per command, enforced inside the container. The SIGALRM timeout in
+    # the env only works in the main thread, so parallel rollouts had no limit at all.
+    COMMAND_TIMEOUT = 200
+
     def execute_command(self, command: str):
-        cmd = ["bash", "-c", command]
+        cmd = ["timeout", "-k", "10", str(self.COMMAND_TIMEOUT), "bash", "-c", command]
+        started = time.monotonic()
         exit_code, output = self.container.exec_run(cmd, workdir=self.work_dir)
+        if exit_code in (124, 137) and time.monotonic() - started >= self.COMMAND_TIMEOUT:
+            partial = output.decode("utf-8", errors="ignore").strip()
+            return (f"{partial}\n" if partial else "") + (
+                f"Action execution time exceeded! The command was stopped after "
+                f"{self.COMMAND_TIMEOUT} seconds. Use a faster query (e.g. add LIMIT, "
+                f"avoid correlated subqueries on large unindexed tables).")
         ## can't create a new python environment in the container, eg. python3 -m venv /path/to/venv
         if "venv" in command:
             return "Creating a new python environment is not allowed in the container. You can use 'pip install' to install the required packages."

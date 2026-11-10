@@ -43,7 +43,8 @@ class PromptAgent:
         temperature=0.5,
         max_memory_length=10,
         max_steps=15,
-        use_plan=False
+        use_plan=False,
+        use_memory_tools=True,
     ):
         self.model = model
         self.max_tokens = max_tokens
@@ -63,6 +64,9 @@ class PromptAgent:
         self.codes = []
         self.work_dir = "/workspace"
         self.use_plan = use_plan
+        # False gives the original Spider Agent action space (no memory tools), as used
+        # by run.py for the plain Spider Agent baseline.
+        self.use_memory_tools = use_memory_tools
 
         # AgeMem Memory Store & Context Manager
         self.memory_store = MemoryStore()
@@ -113,7 +117,7 @@ class PromptAgent:
         else:
             base_actions = [Bash, CreateFile, EditFile, Terminate]
 
-        self._AVAILABLE_ACTION_CLASSES = base_actions + MEMORY_ACTION_CLASSES
+        self._AVAILABLE_ACTION_CLASSES = base_actions + (MEMORY_ACTION_CLASSES if self.use_memory_tools else [])
         action_space = "".join([action_cls.get_action_description() for action_cls in self._AVAILABLE_ACTION_CLASSES])
 
         if self.env.task_config['type'] == 'Bigquery':

@@ -73,6 +73,11 @@ def config() -> argparse.Namespace:
     parser.add_argument("--no_sf", action="store_true", default=False, help="Filter out all Snowflake tasks (instance_id containing 'sf')")
     parser.add_argument("--home_local", action="store_true", default=False, help="Route model through home PC via Cloudflare tunnel (spiderhunter.stream). Without this flag, non-API models are routed to vast.ai GPU.")
     parser.add_argument("--overwriting", action="store_true", default=False)
+    parser.add_argument("--memory_tools", action="store_true", default=False,
+                        help="Offer the AgeMem memory tools too. Off by default: run.py is the plain Spider Agent baseline.")
+    parser.add_argument("--no_result_reminder", action="store_true", default=False,
+                        help="Turn off the one-time reminder when the agent terminates without result.csv "
+                             "(AgeMem's final stage has it, so it is on by default for a matched comparison).")
     parser.add_argument("--retry_failed", action="store_true", default=False)
 
     # output related
@@ -138,7 +143,8 @@ def test(
         temperature=args.temperature,
         max_memory_length=args.max_memory_length,
         max_steps=args.max_steps,
-        use_plan=args.plan
+        use_plan=args.plan,
+        use_memory_tools=args.memory_tools,
     )
     valid_ids = []
     ## load task configs
@@ -187,6 +193,8 @@ def test(
                 task_configs = [task_configs[i] for i in indices]
     
     total_tasks = len(task_configs)
+    if total_tasks == 0:
+        logger.warning("No tasks match the filters (--task_id / --sample / --example_index) in %s; nothing to run.", args.test_path)
     for idx, task_config in enumerate(task_configs, 1):
         logger.info(f"===========================================================")
         logger.info(f"Progress: [{idx}/{total_tasks}] Processing {task_config['instance_id']}")
@@ -257,6 +265,9 @@ def test(
         )
     
         agent.set_env_and_task(env)
+        # Reset per task: the same agent object is reused for every task.
+        agent.require_result_file = not args.no_result_reminder
+        agent.result_reminder_step = None
     
         logger.info('Task input:' + task_config['question'])
         done, result_output = agent.run()

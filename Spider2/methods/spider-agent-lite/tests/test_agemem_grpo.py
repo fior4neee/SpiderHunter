@@ -1434,7 +1434,7 @@ class TestCdCommandOutput(unittest.TestCase):
         out = ctl.execute_command("cd /workspace/sub && python3 query.py")
         self.assertEqual(out, "col_a,col_b\n1,2")
         self.assertEqual(ctl.work_dir, "/workspace/sub")
-        self.assertEqual(container.exec_run.call_args[0][0], ["bash", "-c", "cd /workspace/sub && python3 query.py"])
+        self.assertEqual(container.exec_run.call_args[0][0], ["timeout", "-k", "10", "200", "bash", "-c", "cd /workspace/sub && python3 query.py"])
 
     def test_cd_semicolon_command_returns_output(self):
         ctl, _ = self._ctl(b"hello")
