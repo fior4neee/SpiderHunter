@@ -41,8 +41,12 @@ def _table_known(ref: str, tables: set) -> bool:
     name = re.sub(r"_?\*$", "", str(ref).strip().strip("`").split(".")[-1]).lower()
     if name in tables or segs[-1] in tables:
         return True
-    # wildcard / date-suffixed tables: ga_sessions_* matches ga_sessions_20170801
-    return bool(name) and any(t.startswith(name) for t in tables)
+    # wildcard / date-suffixed tables: ga_sessions_* and ga_sessions_20170802 match
+    # ga_sessions_20170801 (schema files often list only some shards)
+    if name and any(t.startswith(name) for t in tables):
+        return True
+    family = _table_family(ref)
+    return bool(family) and any(_table_family(t) == family for t in tables)
 
 
 def _column_known(ref: str, columns: set) -> bool:
