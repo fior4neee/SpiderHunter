@@ -947,6 +947,28 @@ class TestTrainingStepCap(unittest.TestCase):
         # no limit by default
         self.assertTrue(any(c["rollout"] == 0 for c in self._select(cands, cap=0) if c["stage"] == "tau_3"))
 
+    def _counts(self, out):
+        counts = {}
+        for c in out:
+            counts[c["select_class"]] = counts.get(c["select_class"], 0) + 1
+        return counts
+
+    def test_split_sets_counts_for_stage_1_2_3(self):
+        cands = self._make(rollouts=8)                       # 8 credited memory steps available
+        out = self._select(cands, cap=32, split=(8, 8, 16))
+        self.assertEqual(self._counts(out), {"memory": 8, "plan": 8, "solve": 16})
+
+    def test_split_remainder_goes_to_other_steps(self):
+        out = self._select(self._make(rollouts=8), cap=32, split=(4, 8, 12))
+        self.assertEqual(self._counts(out), {"memory": 4, "plan": 8, "solve": 12, "other": 8})
+
+    def test_split_class_short_of_steps_passes_its_count_on(self):
+        out = self._select(self._make(rollouts=4), cap=32, split=(8, 8, 16))   # only 4 memory steps exist
+        counts = self._counts(out)
+        self.assertEqual(len(out), 32)
+        self.assertEqual(counts["memory"], 4)
+        self.assertEqual(counts["solve"], 20)                # the 4 spare go to solve first
+
     def test_selection_is_deterministic(self):
         key = lambda out: [(c["rollout"], c["stage"], c["step_idx"]) for c in out]
         self.assertEqual(key(self._select(cap=14)), key(self._select(cap=14)))

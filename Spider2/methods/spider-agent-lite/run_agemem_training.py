@@ -13,7 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 import requests
 
@@ -218,6 +218,7 @@ def select_training_steps(
     plan_share: float = 0.2,
     seed: Any = 0,
     max_prompt_chars: Optional[int] = MAX_TRAIN_PROMPT_CHARS,
+    split: Optional[Tuple[int, int, int]] = None,
 ) -> List[Dict[str, Any]]:
     """Choose the steps of one task to train on.
 
@@ -234,6 +235,11 @@ def select_training_steps(
       plan    latest first (the accepted plan before the rejected ones)
       memory  highest memory_score first
       other   random
+
+    ``split`` = (stage 1, stage 2, stage 3) replaces the shares with step counts:
+    memory steps, plan steps and solve steps. Whatever the three leave of the cap goes
+    to ``other`` steps (exploration SQL, context tools) first. A class with fewer
+    steps than its count passes the rest on in the usual order.
     Original order is preserved in the result.
     """
     import random
@@ -279,11 +285,20 @@ def select_training_steps(
         return picked
 
     chosen: List[int] = []
-    solve_quota = max(1, int(round(max_steps * solve_share)))
-    plan_quota = int(round(max_steps * plan_share))
-    chosen += round_robin(classes["solve"], solve_quota, set(chosen))
-    chosen += round_robin(classes["plan"], plan_quota, set(chosen))
-    chosen += round_robin(classes["memory"], max_steps - len(chosen), set(chosen))
+    if split is not None:
+        memory_quota, plan_quota, solve_quota = (max(0, int(x)) for x in split)
+        chosen += round_robin(classes["solve"], min(solve_quota, max_steps), set(chosen))
+        chosen += round_robin(classes["plan"], min(plan_quota, max_steps - len(chosen)), set(chosen))
+        chosen += round_robin(classes["memory"], min(memory_quota, max_steps - len(chosen)), set(chosen))
+        spare = max_steps - (memory_quota + plan_quota + solve_quota)
+        if spare > 0:
+            chosen += round_robin(classes["other"], min(spare, max_steps - len(chosen)), set(chosen))
+    else:
+        solve_quota = max(1, int(round(max_steps * solve_share)))
+        plan_quota = int(round(max_steps * plan_share))
+        chosen += round_robin(classes["solve"], solve_quota, set(chosen))
+        chosen += round_robin(classes["plan"], plan_quota, set(chosen))
+        chosen += round_robin(classes["memory"], max_steps - len(chosen), set(chosen))
     for cls in ("solve", "plan", "memory", "other"):
         if len(chosen) >= max_steps:
             break
@@ -970,6 +985,7 @@ def run_grpo_training_loop(
     sigma_floor: float = 0.1,
     max_train_steps: int = 20,
     max_train_prompt_chars: int = 0,
+    split_train: Optional[Tuple[int, int, int]] = None,
     base_model_name: str = "",
     train_on_all_failed: bool = False,
     train_on_all_correct: bool = False,
@@ -1206,6 +1222,7 @@ def run_grpo_training_loop(
             experience_buffer = select_training_steps(
                 experience_buffer, max_train_steps, seed=instance_id,
                 max_prompt_chars=max_train_prompt_chars or None,
+                split=split_train,
             )
             counts = {}
             for e in experience_buffer:
@@ -1458,6 +1475,11 @@ def main():
     parser.add_argument("--max_train_steps", type=int, default=20,
                         help="Cap on training steps per task: 60%% Stage 3 solve steps, 20%% plan "
                              "steps, the rest memory steps that earned credit (0 = no cap)")
+    parser.add_argument("--split_train", type=str, default=None,
+                        help="Training steps per task for stage 1,2,3, e.g. 8,8,16: memory steps that "
+                             "earned credit, plan steps, Stage 3 solve steps. If they total less than "
+                             "--max_train_steps the rest goes to other steps (exploration SQL, context "
+                             "tools). Default: 60%% solve, 20%% plan, rest memory.")
     parser.add_argument("--max_train_prompt_chars", type=int, default=0,
                         help="Drop training steps whose prompt is longer than this many characters "
                              "(0 = no limit). Use if the trainer GPU runs out of memory.")
@@ -1623,6 +1645,20 @@ def main():
         os.environ.setdefault("LOCAL_TRAIN_BASE", "http://localhost:8001")
         os.environ.setdefault("VLLM_MAX_MODEL_LEN", str(args.max_model_len))
 
+    split_train = None
+    if args.split_train:
+        try:
+            split_train = tuple(int(x) for x in args.split_train.split(","))
+        except ValueError:
+            parser.error("--split_train needs three whole numbers, e.g. 8,8,16")
+        if len(split_train) != 3 or min(split_train) < 0:
+            parser.error("--split_train needs three non-negative numbers: stage 1,2,3")
+        if args.max_train_steps and sum(split_train) > args.max_train_steps:
+            parser.error(f"--split_train totals {sum(split_train)}, more than --max_train_steps "
+                         f"{args.max_train_steps}")
+        logger.info(f"--split_train: memory={split_train[0]}, plan={split_train[1]}, solve={split_train[2]}, "
+                    f"other={max(0, (args.max_train_steps or 0) - sum(split_train))}")
+
     run_grpo_training_loop(
         tasks=tasks,
         source_data_dir=source_data_dir,
@@ -1652,6 +1688,7 @@ def main():
         sigma_floor=args.sigma_floor,
         max_train_steps=args.max_train_steps,
         max_train_prompt_chars=args.max_train_prompt_chars,
+        split_train=split_train,
         train_on_all_failed=args.train_on_all_failed,
         train_on_all_correct=args.train_on_all_correct,
         step_offset=step_offset,
