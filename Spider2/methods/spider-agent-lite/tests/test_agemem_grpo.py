@@ -1401,7 +1401,8 @@ class TestCorrectnessDominatesReward(unittest.TestCase):
         self.assertEqual((rc.w_task, rc.w_context, rc.w_memory), (0.6, 0.0, 0.2))
         self.assertEqual((rc.P_rounds, rc.P_overflow), (-0.3, -0.2))
         gap = 2 * rc.w_task                      # R_task is +1 or -1
-        everything_else = rc.w_context + rc.w_memory + abs(rc.P_rounds) + abs(rc.P_overflow)
+        everything_else = (rc.w_context + rc.w_memory + abs(rc.P_rounds) + abs(rc.P_overflow)
+                           + abs(rc.P_truncation))
         self.assertGreater(gap, everything_else)
 
     def test_worst_correct_beats_best_incorrect(self):
@@ -2785,6 +2786,64 @@ class TestReferenceSqlAndDiscount(unittest.TestCase):
         _, bd = rc.calculate_reward(dump, {"success": True, "exec_acc": 1.0})
         self.assertEqual(bd["r_task"], 1.0)
         self.assertAlmostEqual(bd["memory"]["r_relevance"], 6 / 21)
+
+
+class TestTruncationPenalty(unittest.TestCase):
+    """Penalty when the harness truncated the context and no context tool had been used first."""
+
+    def _traj(self, s1_actions, cuts1=(), s3_actions=("LOCAL_DB_SQL(x)",), cuts3=()):
+        mk = lambda acts: [{"observation": "o", "response": "r", "action": a} for a in acts]
+        return {"question": "q", "final_done": True, "initial_memory_store": [],
+                "tau_1": {"trajectory": mk(s1_actions), "context_truncation_steps": list(cuts1)},
+                "tau_2": {"trajectory": []},
+                "tau_3": {"trajectory": mk(s3_actions), "context_truncation_steps": list(cuts3)}}
+
+    def _bd(self, traj):
+        return CompositeRewardCalculator().calculate_reward(traj, {"success": True, "exec_acc": 1.0})[1]
+
+    def test_no_truncation_no_penalty_and_no_bonus_for_tools(self):
+        plain = self._bd(self._traj(["Bash(ls)", "Bash(ls)"]))
+        tools = self._bd(self._traj(["Summary_context(span='all')", "Bash(ls)"]))
+        self.assertEqual(plain["p_penalty"], 0.0)
+        self.assertEqual(plain["r_composite"], tools["r_composite"])
+
+    def test_truncation_without_a_tool_is_penalised_once(self):
+        bd = self._bd(self._traj(["Bash(a)", "Bash(b)", "Bash(c)"], cuts1=[1, 2]))
+        self.assertEqual(bd["p_penalty"], CompositeRewardCalculator().P_truncation)
+        self.assertEqual((bd["context_truncations"], bd["unmanaged_truncation"]), (2, True))
+
+    def test_tool_before_truncation_avoids_the_penalty(self):
+        bd = self._bd(self._traj(["Filter_context(criteria='x')", "Bash(b)", "Bash(c)"], cuts1=[2]))
+        self.assertEqual(bd["p_penalty"], 0.0)
+        self.assertEqual((bd["context_truncations"], bd["unmanaged_truncation"]), (1, False))
+        # a tool used in Stage 1 also covers a truncation in Stage 3
+        bd = self._bd(self._traj(["Summary_context(span='all')"], s3_actions=["Bash(a)", "Bash(b)"], cuts3=[1]))
+        self.assertEqual(bd["p_penalty"], 0.0)
+
+    def test_tool_only_after_truncation_is_still_penalised(self):
+        bd = self._bd(self._traj(["Bash(a)", "Bash(b)", "Summary_context(span='all')"], cuts1=[1]))
+        self.assertTrue(bd["unmanaged_truncation"])
+
+    def test_agent_records_history_truncation(self):
+        from spider_agent.agent import agents
+        a = agents.PromptAgent.__new__(agents.PromptAgent)
+        msg = lambda r: {"role": r, "content": [{"type": "text", "text": "x"}]}
+        a.history_messages = [msg("system"), msg("user"), msg("assistant"), msg("user"), msg("assistant")]
+        a.model, a.max_tokens, a.top_p, a.temperature = "vllm/x", 16384, 0.9, 0.9
+        a.observations, a.actions, a.thoughts, a.responses = [], [], [], []
+        a.logprobs, a.training_steps = [], []
+        a.parse_action = lambda text: MagicMock(name="action")
+        a._add_message = lambda *args, **kw: None
+        replies = [(False, "context_length_exceeded", None), (False, "context_length_exceeded", None),
+                   (True, "Thought: ok\nAction: Terminate(output='x')", -1.0)]
+        with patch.object(agents, "call_llm", side_effect=replies):
+            a.predict("obs")
+        self.assertEqual(a.context_truncation_steps, [0])       # once per step
+        a.system_message = "sys"
+        a.memory_store = MagicMock()
+        self.assertEqual(a.get_trajectory()["context_truncation_steps"], [0])
+        a.clear_trajectory()
+        self.assertEqual(a.context_truncation_steps, [])
 
 
 if __name__ == "__main__":

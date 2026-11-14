@@ -109,6 +109,7 @@ class PromptAgent:
         self.responses.clear()
         self.logprobs.clear()
         self.training_steps.clear()
+        self.context_truncation_steps = []
 
     def reset_stm(self):
         """
@@ -314,6 +315,15 @@ class PromptAgent:
                     logger.warning(f"Observation too long for the context window; shortened from "
                                    f"{len(obs_text)} to {len(obs)} characters")
                 elif response in ["context_length_exceeded", "rate_limit_exceeded", "max_tokens", "unknown_error"]:
+                    if response == "context_length_exceeded":
+                        # The harness is dropping old messages because the context is full.
+                        # Recorded (once per step) so the reward can tell whether the agent
+                        # had used Summary_context / Filter_context before this happened.
+                        steps = getattr(self, "context_truncation_steps", None)
+                        if steps is None:
+                            steps = self.context_truncation_steps = []
+                        if len(self.observations) not in steps:
+                            steps.append(len(self.observations))
                     self.history_messages = [self.history_messages[0]] + self.history_messages[3:]
                 else:
                     raise Exception(f"Failed to call LLM, response: {response}")
@@ -541,6 +551,8 @@ class PromptAgent:
             "memory_store": self.memory_store.get_all_memories(),
             # Stage 3 step at which the missing-result.csv reminder fired (None if it didn't)
             "result_reminder_step": getattr(self, "result_reminder_step", None),
+            # Step indexes at which the harness had to drop old messages to fit the context
+            "context_truncation_steps": list(getattr(self, "context_truncation_steps", None) or []),
         }
         return trajectory_log
 

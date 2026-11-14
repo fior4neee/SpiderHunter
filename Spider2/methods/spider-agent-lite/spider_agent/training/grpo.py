@@ -20,6 +20,11 @@ class CompositeRewardCalculator:
 
     Where:
     P_penalty = P_rounds * indicator(N_stage3 > N_max) + P_overflow * indicator(T_memory > T_max_memory)
+                + P_truncation * indicator(context truncated with no context tool used first)
+
+    The truncation term fires when the harness had to drop old messages to fit the
+    context window and the agent had not called Summary_context or Filter_context
+    before that point. Managing the context is otherwise neither rewarded nor penalised.
 
     N_stage3 counts Stage 3 (task execution) steps only; Stages 1 and 2 are not
     penalised for length. N_max defaults to 15.
@@ -30,12 +35,14 @@ class CompositeRewardCalculator:
         self,
         # Weights and penalties are chosen so a correct rollout always outranks an
         # incorrect one: the correctness gap (2 * w_task = 1.2) exceeds everything
-        # else that can differ (w_context + w_memory + |P_rounds| + |P_overflow| = 0.7).
+        # else that can differ (w_context + w_memory + |P_rounds| + |P_overflow|
+        # + |P_truncation| = 0.8).
         w_task: float = 0.6,
         w_context: float = 0.0,
         w_memory: float = 0.2,
         P_rounds: float = -0.3,
         P_overflow: float = -0.2,
+        P_truncation: float = -0.1,
         N_max: int = 15,
         T_max: int = 16000,
         T_max_memory: int = 2000,
@@ -49,6 +56,7 @@ class CompositeRewardCalculator:
         self.w_memory = w_memory
         self.P_rounds = P_rounds
         self.P_overflow = P_overflow
+        self.P_truncation = P_truncation
         self.N_max = N_max
         self.T_max = T_max
         self.T_max_memory = T_max_memory
@@ -216,6 +224,25 @@ class CompositeRewardCalculator:
         return r_memory
 
 
+    @staticmethod
+    def unmanaged_truncation(trajectory: Dict[str, Any]) -> Tuple[bool, int]:
+        """(fired, truncations): fired is True when the harness truncated the context at
+        a point before which the rollout had not called Summary_context or Filter_context."""
+        tool_used = False
+        fired = False
+        total = 0
+        for stage in ("tau_1", "tau_2", "tau_3"):
+            data = trajectory.get(stage, {}) or {}
+            cuts = sorted(int(c) for c in (data.get("context_truncation_steps") or []))
+            total += len(cuts)
+            for i, step in enumerate(data.get("trajectory", []) or []):
+                # a truncation recorded at index i happened while predicting step i
+                if any(c == i for c in cuts) and not tool_used:
+                    fired = True
+                if str(step.get("action", "")).startswith(("Summary_context", "Filter_context")):
+                    tool_used = True
+        return fired, total
+
     def compute_penalty_value(self, N_stage3: int, T_memory: int) -> float:
         """
         Computes the penalty equation:
@@ -273,7 +300,10 @@ class CompositeRewardCalculator:
         # Overflow penalty looks only at what this rollout wrote to long-term memory
         T_memory = sum(len(str(m.get("content", ""))) for m in mr.new_memories(trajectory)) // 4
 
+        truncation_fired, truncations = self.unmanaged_truncation(trajectory)
         p_penalty = self.compute_penalty_value(N_stage3, T_memory)
+        if truncation_fired:
+            p_penalty += self.P_truncation
         r_composite = self.compute_total_reward(r_task, r_context, r_memory, p_penalty)
 
         breakdown = {
@@ -285,6 +315,8 @@ class CompositeRewardCalculator:
             "N_rounds": N_rounds,
             "N_stage3": N_stage3,
             "result_reminder_fired": reminder_step is not None,
+            "context_truncations": truncations,
+            "unmanaged_truncation": truncation_fired,
             "memory": dict(self.last_memory_breakdown),
             "T_used": T_used,
             "T_memory": T_memory,
