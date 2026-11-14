@@ -168,9 +168,11 @@ def all_rollouts_correct(eval_results) -> bool:
             and all(float(e.get("exec_acc", 0.0)) >= 1.0 for e in results))
 
 
-# Longest prompt (in characters) a training step may have. Longer sequences run the
-# trainer GPU out of memory and are skipped there anyway (~3 characters per token).
-MAX_TRAIN_PROMPT_CHARS = 72000
+# Optional limit on the prompt length (in characters) of a training step, for a trainer
+# GPU that runs out of memory on long sequences (~3 characters per token). Off by
+# default: the trainer already truncates to --max_seq_len and skips a step that does
+# not fit.
+MAX_TRAIN_PROMPT_CHARS = None
 
 _SCORED_MEMORY_RE = re.compile(r"^(?:Add_memory|Retrieve_memory)\b")
 _UNTRAINED_RE = re.compile(r"^(?:Update_memory|Delete_memory|None)\b")
@@ -967,6 +969,7 @@ def run_grpo_training_loop(
     server_manager: Optional[ServerManager] = None,
     sigma_floor: float = 0.1,
     max_train_steps: int = 20,
+    max_train_prompt_chars: int = 0,
     base_model_name: str = "",
     train_on_all_failed: bool = False,
     train_on_all_correct: bool = False,
@@ -1202,6 +1205,7 @@ def run_grpo_training_loop(
             total_candidates = len(experience_buffer)
             experience_buffer = select_training_steps(
                 experience_buffer, max_train_steps, seed=instance_id,
+                max_prompt_chars=max_train_prompt_chars or None,
             )
             counts = {}
             for e in experience_buffer:
@@ -1454,6 +1458,9 @@ def main():
     parser.add_argument("--max_train_steps", type=int, default=20,
                         help="Cap on training steps per task: 60%% Stage 3 solve steps, 20%% plan "
                              "steps, the rest memory steps that earned credit (0 = no cap)")
+    parser.add_argument("--max_train_prompt_chars", type=int, default=0,
+                        help="Drop training steps whose prompt is longer than this many characters "
+                             "(0 = no limit). Use if the trainer GPU runs out of memory.")
     parser.add_argument("--ssh_host", type=str, default=None)
     parser.add_argument("--ssh_port", type=int, default=22)
     parser.add_argument("--max_model_len", type=int, default=32768)
@@ -1644,6 +1651,7 @@ def main():
         server_manager=server_manager,
         sigma_floor=args.sigma_floor,
         max_train_steps=args.max_train_steps,
+        max_train_prompt_chars=args.max_train_prompt_chars,
         train_on_all_failed=args.train_on_all_failed,
         train_on_all_correct=args.train_on_all_correct,
         step_offset=step_offset,

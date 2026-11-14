@@ -941,11 +941,11 @@ class TestTrainingStepCap(unittest.TestCase):
         for c in cands:
             if c["rollout"] == 0 and c["stage"] == "tau_3":
                 c["prompt_chars"] = 90_000
-        out = self._select(cands, cap=0)
+        out = self._select(cands, cap=0, max_prompt_chars=72_000)
         self.assertFalse(any(c["rollout"] == 0 and c["stage"] == "tau_3" for c in out))
         self.assertTrue(any(c["select_class"] == "too_long" for c in cands))
-        self.assertTrue(any(c["rollout"] == 0 for c in self._select(cands, cap=0, max_prompt_chars=None)
-                            if c["stage"] == "tau_3"))
+        # no limit by default
+        self.assertTrue(any(c["rollout"] == 0 for c in self._select(cands, cap=0) if c["stage"] == "tau_3"))
 
     def test_selection_is_deterministic(self):
         key = lambda out: [(c["rollout"], c["stage"], c["step_idx"]) for c in out]
