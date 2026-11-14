@@ -5,7 +5,10 @@ from typing import Dict, List, Any, Tuple, Optional
 from spider_agent.agent.agents import AgeMemAgent
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 from spider_agent.training.distractor_gen import DistractorGenerator
-from spider_agent.agent.action import Add_memory, Filter_context, Summary_context, Retrieve_memory, Terminate
+from spider_agent.agent.action import (
+    Add_memory, Update_memory, Delete_memory, Filter_context, Summary_context, Retrieve_memory, Terminate,
+    LOCAL_DB_SQL, BIGQUERY_EXEC_SQL, SNOWFLAKE_EXEC_SQL, Submit_plan,
+)
 from spider_agent.training.plan import validate_plan, format_plan
 from spider_agent.training.schema import load_task_schema
 
@@ -14,6 +17,15 @@ logger = logging.getLogger("spider_agent.pipeline")
 # Stage 2 is for short-term context control only: no Bash, SQL or file tools, so the
 # task cannot be solved (or explored further) before Stage 3.
 STAGE2_ALLOWED_ACTIONS = (Filter_context, Summary_context, Retrieve_memory, Terminate)
+
+# The plan stage is for planning: SQL (to confirm a column or a value), memory and context
+# tools, and Submit_plan. Bash and file actions are blocked, so no script can produce the
+# answer file here.
+PLAN_STAGE_ALLOWED_ACTIONS = (
+    Submit_plan, LOCAL_DB_SQL, BIGQUERY_EXEC_SQL, SNOWFLAKE_EXEC_SQL,
+    Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context,
+    Terminate,
+)
 
 # Keywords indicating procedural/methodological memory (high-value for cross-task transfer)
 PROCEDURAL_SIGNAL_KEYWORDS = [
@@ -84,7 +96,7 @@ class AgeMemPipeline:
       - The agent sees the task question, explores the database for it and stores
         verified, database-specific facts in M_t.
     Stage 2: Plan (tau_2, only with use_plan=True, the default)
-      - Same context. The agent may keep exploring, and must call Submit_plan with
+      - Same context. The agent may run SQL (Bash and file actions are blocked), and must call Submit_plan with
         tables, join keys, filters, output columns and grain. The plan is checked
         against the task's schema and the data the agent has seen; the stage ends
         when a plan is accepted or the step budget runs out. A result.csv written
@@ -268,8 +280,9 @@ class AgeMemPipeline:
         """
         Stage 2 of the question-aware pipeline: plan before solving (tau^(2)).
 
-        Runs in Stage 1's context. Every action is available, so the agent can run more
-        queries, but the stage only ends early when Submit_plan is accepted. `seen_text`
+        Runs in Stage 1's context. Only PLAN_STAGE_ALLOWED_ACTIONS run: the agent can
+        still query the database, but Bash and file actions are blocked. The stage ends
+        early when Submit_plan is accepted. `seen_text`
         is what the agent observed in Stage 1; filter values in the plan must appear in
         it or in this stage's observations.
         """
@@ -292,7 +305,8 @@ class AgeMemPipeline:
             f"Call `Submit_plan` with the tables you will read, how they join, the filters with the "
             f"exact values you saw in the data, the output columns and what one row of the answer is. "
             f"The plan is checked against the database; if it is rejected you are told why. "
-            f"You may run more queries first if you need to confirm a column or a value. "
+            f"You may run SQL queries first if you need to confirm a column or a value. "
+            f"Bash and file actions are disabled in this stage and will not be executed. "
             f"Do NOT write result.csv in this stage: it would be deleted."
         )
         self.agent.history_messages.append({
@@ -306,10 +320,12 @@ class AgeMemPipeline:
                 if self.on_progress:
                     self.on_progress("PLAN", step, total)
             self.agent.plan_ends_stage = True
+            self.agent.allowed_action_classes = PLAN_STAGE_ALLOWED_ACTIONS
             try:
                 self.agent.run(on_step=_plan_step)
             finally:
                 self.agent.plan_ends_stage = False
+                self.agent.allowed_action_classes = None
 
         tau_2 = self.agent.get_trajectory()
         logger.info(f"Stage 2 (Plan) Complete. Plan accepted: "

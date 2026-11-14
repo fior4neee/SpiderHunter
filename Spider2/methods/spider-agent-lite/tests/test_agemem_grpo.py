@@ -2462,6 +2462,24 @@ class TestPipelineWithoutStage2(unittest.TestCase):
         self.assertIn("Your accepted plan:", s3)
         self.assertIn("- output_columns: ['a']", s3)
 
+    def test_plan_stage_blocks_bash_and_file_actions(self):
+        from spider_agent.training.pipeline import PLAN_STAGE_ALLOWED_ACTIONS
+        from spider_agent.agent.action import (Bash, CreateFile, EditFile, Submit_plan,
+                                               BIGQUERY_EXEC_SQL, LOCAL_DB_SQL, Retrieve_memory)
+        for blocked in (Bash, CreateFile, EditFile):
+            self.assertNotIn(blocked, PLAN_STAGE_ALLOWED_ACTIONS)
+        for allowed in (Submit_plan, BIGQUERY_EXEC_SQL, LOCAL_DB_SQL, Retrieve_memory):
+            self.assertIn(allowed, PLAN_STAGE_ALLOWED_ACTIONS)
+        pipeline, agent = self._pipeline()
+        agent.accepted_plan = None
+        during = []
+        agent.run.side_effect = lambda on_step=None: during.append(agent.allowed_action_classes) or (False, "")
+        agent.allowed_action_classes = None
+        pipeline.run_plan_stage(self.TASK)
+        self.assertEqual(during, [PLAN_STAGE_ALLOWED_ACTIONS])
+        self.assertIsNone(agent.allowed_action_classes)
+        self.assertIn("Bash and file actions are disabled", agent.history_messages[-1]["content"][0]["text"])
+
     def test_legacy_pipeline_has_no_plan_or_result_check(self):
         pipeline, _ = self._pipeline(use_stage2=True)
         self.assertFalse(pipeline.use_plan)
