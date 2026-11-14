@@ -7,8 +7,10 @@ All three parts score only what THIS rollout did to long-term memory:
 
   R_storage      LLM judge (Memory Quality prompt) comparing the memories the rollout
                  added against facts derived from the gold SQL.
-  R_relevance    Deterministic gold-schema overlap: share of the gold SQL's tables,
-                 columns and functions that the added memories mention.
+  R_relevance    Deterministic gold-schema coverage: share of the gold SQL's tables,
+                 columns and functions brought in by the rollout's Add_memory and
+                 Retrieve_memory steps, each step credited with the terms it adds
+                 (see step_relevance).
   R_maintenance  1.0 only if an Update_memory / Delete_memory call was effective
                  (changed content materially, or removed a near-duplicate).
 
@@ -139,6 +141,13 @@ def extract_gold_terms(gold_sql: str) -> Dict[str, List[str]]:
     return {"tables": tables, "functions": functions, "columns": columns}
 
 
+def _matched_terms(terms: List[str], text: str) -> List[str]:
+    """Terms that appear in ``text`` as whole identifiers (case-insensitive)."""
+    low = text.lower()
+    return [t for t in terms
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t.lower()) + r"(?![A-Za-z0-9_])", low)]
+
+
 def gold_schema_overlap(memories: List[Dict[str, Any]], gold_sql: str) -> Tuple[float, Dict[str, Any]]:
     """Share of the gold SQL's tables / columns / functions mentioned anywhere in the
     given memories (case-insensitive, whole-identifier match)."""
@@ -146,10 +155,91 @@ def gold_schema_overlap(memories: List[Dict[str, Any]], gold_sql: str) -> Tuple[
     all_terms = terms["tables"] + terms["functions"] + terms["columns"]
     if not all_terms or not memories:
         return 0.0, {"gold_terms": len(all_terms), "matched": []}
-    text = " ".join(str(m.get("content", "")) for m in memories).lower()
-    matched = [t for t in all_terms
-               if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t.lower()) + r"(?![A-Za-z0-9_])", text)]
+    text = " ".join(str(m.get("content", "")) for m in memories)
+    matched = _matched_terms(all_terms, text)
     return len(matched) / len(all_terms), {"gold_terms": len(all_terms), "matched": matched}
+
+
+# ---------------------------------------------------------------------------
+# 3B. Per-step relevance of Add_memory / Retrieve_memory
+# ---------------------------------------------------------------------------
+
+_ADDED_ID_RE = re.compile(r"'memory_id': '([^']+)'")
+_STAGES = ("tau_1", "tau_2", "tau_3")
+
+
+def _added_memory_text(action: str, result_obs: str, store: Dict[Any, Dict[str, Any]],
+                       used: set) -> Optional[str]:
+    """Text of the memory an Add_memory step stored, or None if nothing was stored
+    (duplicate rejected, or the memory was deleted later). ``result_obs`` is the
+    observation the agent received after the step."""
+    if result_obs.startswith("Memory Added:"):
+        m = _ADDED_ID_RE.search(result_obs)
+        mem = store.get(m.group(1)) if m else None
+        if mem is None or mem.get("memory_id") in used:
+            return None
+        used.add(mem.get("memory_id"))
+        return str(mem.get("content", ""))
+    if result_obs:
+        return None
+    # Last step of a stage: its result was never shown, so match on the stored text
+    for mid, mem in store.items():
+        content = str(mem.get("content", ""))
+        if mid not in used and content and content in action:
+            used.add(mid)
+            return content
+    return None
+
+
+def step_relevance(trajectory: Dict[str, Any], gold_sql: str) -> Tuple[float, Dict[str, Any]]:
+    """R_relevance from the rollout's Add_memory and Retrieve_memory steps.
+
+    Steps are walked in order. Each one is credited with the gold-SQL terms (tables,
+    columns, functions) it brings in that no earlier Add_memory / Retrieve_memory step
+    of the rollout had covered, divided by the number of gold terms:
+
+      Add_memory       terms named in the memory it stored (rejected duplicates and
+                       memories deleted later score 0)
+      Retrieve_memory  terms named in the memories it returned
+
+    The step scores sum to the share of gold terms the rollout covered, so the total
+    is in [0, 1] and repeating known content earns nothing. Update_memory and
+    Delete_memory are not scored.
+
+    Returns (score, info); info["steps"] lists every Add / Retrieve step with its
+    stage, step index, new terms and score.
+    """
+    terms = extract_gold_terms(gold_sql)
+    all_terms = terms["tables"] + terms["functions"] + terms["columns"]
+    info: Dict[str, Any] = {"gold_terms": len(all_terms), "matched": [], "steps": [],
+                            "add_score": 0.0, "retrieve_score": 0.0}
+    if not all_terms:
+        return 0.0, info
+
+    store = {m.get("memory_id"): m for m in new_memories(trajectory)}
+    used: set = set()
+    covered: List[str] = []
+    n = len(all_terms)
+    for stage in _STAGES:
+        steps = trajectory.get(stage, {}).get("trajectory", []) or []
+        for i, step in enumerate(steps):
+            action = str(step.get("action", ""))
+            result_obs = str(steps[i + 1].get("observation", "")) if i + 1 < len(steps) else ""
+            if action.startswith("Add_memory"):
+                kind, text = "Add_memory", _added_memory_text(action, result_obs, store, used)
+            elif action.startswith("Retrieve_memory"):
+                kind = "Retrieve_memory"
+                text = result_obs if result_obs.startswith("Retrieved Memories from M_t") else None
+            else:
+                continue
+            new_terms = [t for t in _matched_terms(all_terms, text or "") if t not in covered]
+            covered.extend(new_terms)
+            score = len(new_terms) / n
+            info["steps"].append({"stage": stage, "step_idx": i, "action": kind,
+                                  "new_terms": new_terms, "score": score})
+            info["add_score" if kind == "Add_memory" else "retrieve_score"] += score
+    info["matched"] = covered
+    return len(covered) / n, info
 
 
 # ---------------------------------------------------------------------------

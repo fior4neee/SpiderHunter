@@ -12,8 +12,12 @@ logger = logging.getLogger("spider_agent.grpo")
 class CompositeRewardCalculator:
     """
     Calculates terminal composite reward R(tau):
-    R(tau) = 1/3 * (R_task + R_context + R_memory) + P_penalty
-    
+    R(tau) = w_task * R_task + w_context * R_context + w_memory * R_memory + P_penalty
+
+    R_context is off by default (w_context = 0): it scored the Stage 2 distractor
+    exercise, which the pipeline no longer runs unless asked to. R_memory is
+    R_relevance by default (w_storage = w_maintenance = 0), see compute_memory_reward.
+
     Where:
     P_penalty = P_rounds * indicator(N_stage3 > N_max) + P_overflow * indicator(T_memory > T_max_memory)
 
@@ -26,18 +30,18 @@ class CompositeRewardCalculator:
         self,
         # Weights and penalties are chosen so a correct rollout always outranks an
         # incorrect one: the correctness gap (2 * w_task = 1.2) exceeds everything
-        # else that can differ (w_context + w_memory + |P_rounds| + |P_overflow| = 0.9).
+        # else that can differ (w_context + w_memory + |P_rounds| + |P_overflow| = 0.7).
         w_task: float = 0.6,
-        w_context: float = 0.2,
+        w_context: float = 0.0,
         w_memory: float = 0.2,
         P_rounds: float = -0.3,
         P_overflow: float = -0.2,
         N_max: int = 15,
         T_max: int = 16000,
         T_max_memory: int = 2000,
-        w_storage: float = 0.5,
-        w_maintenance: float = 0.25,
-        w_relevance: float = 0.25,
+        w_storage: float = 0.0,
+        w_maintenance: float = 0.0,
+        w_relevance: float = 1.0,
         judge_fn: Optional[Callable[[str], Optional[str]]] = None,
     ):
         self.w_task = w_task
@@ -142,12 +146,16 @@ class CompositeRewardCalculator:
     def compute_memory_reward(self, trajectory: Dict[str, Any]) -> float:
         """
         R_memory = w_storage * R_storage + w_maintenance * R_maintenance + w_relevance * R_relevance
-        (defaults 0.5 / 0.25 / 0.25). All parts score only what this rollout did:
+        (defaults 0 / 0 / 1, so R_memory = R_relevance). All parts score only what this
+        rollout did:
 
+        - R_relevance: share of the gold SQL's tables / columns / functions brought in
+          by the rollout's Add_memory and Retrieve_memory steps. Each step is credited
+          with the gold terms it adds that earlier steps had not covered, so the step
+          scores sum to a value in [0, 1] (see memory_reward.step_relevance).
         - R_storage: LLM judge (Memory Quality prompt, gpt-4o-mini) comparing the
-          memories this rollout ADDED against facts derived from the gold SQL.
-        - R_relevance: deterministic gold-schema overlap — share of the gold SQL's
-          tables / columns / functions mentioned in the added memories.
+          memories this rollout ADDED against facts derived from the gold SQL. The
+          judge is only called when w_storage > 0.
         - R_maintenance: 1.0 only if an Update_memory / Delete_memory call was
           effective (materially changed content, or removed a near-duplicate).
 
@@ -162,17 +170,19 @@ class CompositeRewardCalculator:
         r_maintenance, maint_stats = mr.effective_maintenance(trajectory)
 
         judged = False
-        overlap_info: Dict[str, Any] = {}
+        rel_info: Dict[str, Any] = {}
         if not gold_sql.strip():
             r_storage = mr.NEUTRAL_SCORE
             r_relevance = mr.NEUTRAL_SCORE
-        elif not added:
-            r_storage = 0.0
-            r_relevance = 0.0
         else:
-            score, judged = mr.judge_memory_quality(question, gold_sql, added, self.judge_fn)
-            r_storage = score if judged else mr.NEUTRAL_SCORE
-            r_relevance, overlap_info = mr.gold_schema_overlap(added, gold_sql)
+            r_relevance, rel_info = mr.step_relevance(trajectory, gold_sql)
+            if not added:
+                r_storage = 0.0
+            elif self.w_storage > 0:
+                score, judged = mr.judge_memory_quality(question, gold_sql, added, self.judge_fn)
+                r_storage = score if judged else mr.NEUTRAL_SCORE
+            else:
+                r_storage = mr.NEUTRAL_SCORE
 
         r_memory = (self.w_storage * r_storage
                     + self.w_maintenance * r_maintenance
@@ -183,11 +193,14 @@ class CompositeRewardCalculator:
             "r_storage": r_storage,
             "r_maintenance": r_maintenance,
             "r_relevance": r_relevance,
+            "r_relevance_add": rel_info.get("add_score"),
+            "r_relevance_retrieve": rel_info.get("retrieve_score"),
+            "relevance_steps": rel_info.get("steps", []),
             "new_memories": len(added),
             "has_gold_sql": bool(gold_sql.strip()),
             "storage_judged": judged,
-            "gold_terms": overlap_info.get("gold_terms"),
-            "gold_terms_matched": len(overlap_info.get("matched", [])) if overlap_info else None,
+            "gold_terms": rel_info.get("gold_terms"),
+            "gold_terms_matched": len(rel_info.get("matched", [])) if rel_info else None,
             **maint_stats,
         }
         return r_memory
@@ -224,7 +237,8 @@ class CompositeRewardCalculator:
         and aggregates final composite reward R(tau).
         """
         r_task = self.compute_task_reward(trajectory.get("final_done", False), eval_result)
-        r_context = self.compute_context_reward(trajectory)
+        # R_context scores the Stage 2 exercise; skipped unless it carries weight
+        r_context = self.compute_context_reward(trajectory) if self.w_context else 0.0
         r_memory = self.compute_memory_reward(trajectory)
 
         # Extract step counts and T_used. Only Stage 3 length is penalised.

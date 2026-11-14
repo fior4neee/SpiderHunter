@@ -75,6 +75,10 @@ class PromptAgent:
         # Training data: (flattened_messages, response) pairs for GRPO
         self.training_steps = []
 
+        # Optional per-stage allow-list of action classes. None = every available action.
+        # An action outside the list is not executed; the agent is told what it may use.
+        self.allowed_action_classes = None
+
     def clear_trajectory(self):
         """Clear recorded trajectory data without touching history_messages or memory store.
         Used between stages so each stage's get_trajectory() returns only its own steps."""
@@ -395,6 +399,14 @@ class PromptAgent:
                     repeat_action = False
                     logger.info("Terminate without result.csv: reminding the agent once "
                                 "(%d extra step(s) allowed)", step_limit - step_idx - 1)
+                    step_idx += 1
+                    continue
+                allowed = getattr(self, "allowed_action_classes", None)
+                if allowed is not None and not isinstance(action, tuple(allowed)):
+                    names = ", ".join(cls.__name__ for cls in allowed)
+                    obs = (f"{type(action).__name__} is not available in this stage and was not "
+                           f"executed. Available actions: {names}.")
+                    logger.info("Blocked %s: not in this stage's allowed actions", type(action).__name__)
                     step_idx += 1
                     continue
                 if last_action is not None and last_action == action:

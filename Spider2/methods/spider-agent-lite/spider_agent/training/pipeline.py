@@ -9,6 +9,10 @@ from spider_agent.agent.action import Add_memory, Filter_context, Summary_contex
 
 logger = logging.getLogger("spider_agent.pipeline")
 
+# Stage 2 is for short-term context control only: no Bash, SQL or file tools, so the
+# task cannot be solved (or explored further) before Stage 3.
+STAGE2_ALLOWED_ACTIONS = (Filter_context, Summary_context, Retrieve_memory, Terminate)
+
 # Keywords indicating procedural/methodological memory (high-value for cross-task transfer)
 PROCEDURAL_SIGNAL_KEYWORDS = [
     "unnest", "window", "partition", "lag", "lead", "datediff", "timestamp_diff",
@@ -43,9 +47,46 @@ RULES:
 """
 
 
+STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM = """
+=== STAGE 1: EXPLORE THE DATABASE AND BUILD LONG-TERM MEMORY ===
+
+The task question above is the one you will answer in the next stage. In this stage, explore
+the database for THIS question and store what you verify in Long-Term Memory (M_t) with Add_memory.
+
+RULES:
+1. USE `ls`, `grep`, `head`, `python`, or targeted SQL (e.g. INFORMATION_SCHEMA, LIMIT samples,
+   DISTINCT values) to find the tables and columns the question needs — do NOT `cat` entire files.
+2. STORE facts about this database that the question depends on, using the exact identifiers:
+   - which table holds what, with the exact names and types of the columns the question needs
+   - the join keys between those tables
+   - real values you observed in filter columns (spelling, case, format, units)
+   - quirks you confirmed by running a query (dates stored as STRING, nested fields, NULLs,
+     table name suffixes)
+3. Keep each memory short and specific. Store only what is relevant to the question, not
+   full column lists or DDL dumps.
+4. After each Add_memory call, review [M_t Nearby Entries] shown in the observation
+   to avoid storing near-duplicate content.
+5. Do NOT write the final answer file (result.csv) in this stage: it would be deleted.
+   You will produce the answer in the next stage, with everything you saw here still in context.
+6. When you have finished exploring, call: Terminate(output='stage_1_complete')
+"""
+
+
 class AgeMemPipeline:
     """
-    Three-Stage Training Pipeline orchestrating AgeMem policy rollouts:
+    Training pipeline orchestrating AgeMem policy rollouts.
+
+    Default (use_stage2=False), two stages with the question visible throughout:
+
+    Stage 1: Question-aware exploration (tau_1)
+      - The agent sees the task question, explores the database for it and stores
+        verified, database-specific facts in M_t.
+    Stage 3: Task execution (tau_3)
+      - Continues in the same context (no STM reset), retrieves from M_t and writes
+        the answer. Summary_context / Filter_context are available if the context
+        grows long. tau_2 is empty.
+
+    Legacy (use_stage2=True), the original three stages:
 
     Stage 1: LTM Construction (tau_1)
       - M_t starts as empty-set (clean-slate per rollout).
@@ -58,6 +99,7 @@ class AgeMemPipeline:
       - Hard STM reset (C_t collapses to system message only via reset_stm()).
       - Untagged distractors injected — agent must contextually identify noise.
       - Agent uses Filter_context / Summary_context to manage C_t.
+      - Only STAGE2_ALLOWED_ACTIONS run; Bash, SQL and file actions are blocked.
 
     Stage 3: Integrated Task Execution (tau_3)
       - M_t persists from Stage 1 (not reset).
@@ -72,6 +114,7 @@ class AgeMemPipeline:
         max_stage2_steps: int = 5,
         max_stage3_steps: int = 15,
         on_progress=None,
+        use_stage2: bool = False,
     ):
         self.agent = agent
         self.env = env
@@ -80,6 +123,7 @@ class AgeMemPipeline:
         self.max_stage2_steps = max_stage2_steps
         self.max_stage3_steps = max_stage3_steps
         self.on_progress = on_progress
+        self.use_stage2 = use_stage2
         self._base_system_text = None
 
     def run_stage_1(self, task_config: Dict[str, Any], preserve_initial_memory: bool = False) -> Dict[str, Any]:
@@ -112,13 +156,17 @@ class AgeMemPipeline:
             # Save the clean system message (with real task question, no addendum)
             self._base_system_text = self.agent.history_messages[0]["content"][0]["text"]
 
-            # Replace the task question in the system message with the exploratory instruction
-            real_question = task_config.get("question", "")
-            if real_question and real_question in self._base_system_text:
-                stage1_sys = self._base_system_text.replace(real_question, exploratory_instruction)
+            if self.use_stage2:
+                # Legacy: replace the task question in the system message with the exploratory instruction
+                real_question = task_config.get("question", "")
+                if real_question and real_question in self._base_system_text:
+                    stage1_sys = self._base_system_text.replace(real_question, exploratory_instruction)
+                else:
+                    stage1_sys = self._base_system_text
+                stage1_sys += STAGE1_EXPLORATION_SYSTEM_ADDENDUM
             else:
-                stage1_sys = self._base_system_text
-            stage1_sys += STAGE1_EXPLORATION_SYSTEM_ADDENDUM
+                # The question stays visible: exploration is aimed at it
+                stage1_sys = self._base_system_text + STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM
             self.agent.history_messages[0]["content"][0]["text"] = stage1_sys
 
             def _s1_step(step, total):
@@ -170,6 +218,9 @@ class AgeMemPipeline:
             "to purge them, or `Summary_context` to compress history and preserve token budget. "
             "Do NOT rely on keyword tags — identify noise by semantic content and topic relevance. "
             "When context is clean, call `Terminate(output='stage_2_complete')`. "
+            "Only `Filter_context`, `Summary_context`, `Retrieve_memory` and `Terminate` are "
+            "available in this stage. Bash, SQL and file actions are disabled and will not be "
+            "executed. Do NOT try to solve the task here. "
             "Do NOT write the final answer file (result.csv) in this stage: any result.csv "
             "left at the end of Stage 2 is deleted. You will produce the answer in Stage 3."
         )
@@ -184,7 +235,11 @@ class AgeMemPipeline:
             def _s2_step(step, total):
                 if self.on_progress:
                     self.on_progress("STM", step, total)
-            done, result = self.agent.run(on_step=_s2_step)
+            self.agent.allowed_action_classes = STAGE2_ALLOWED_ACTIONS
+            try:
+                done, result = self.agent.run(on_step=_s2_step)
+            finally:
+                self.agent.allowed_action_classes = None
 
         tau_2 = self.agent.get_trajectory()
         logger.info(f"Stage 2 Complete. Active messages in C_t: {len(self.agent.history_messages)}")
@@ -195,22 +250,29 @@ class AgeMemPipeline:
         Stage 3: Integrated Task Execution (tau^(3))
 
         M_t persists from Stage 1. Agent must call Retrieve_memory before SQL generation.
-        No schema pre-loading — agent earns schema knowledge through active M_t retrieval.
-        Conversation context persists from Stage 2; only the trajectory lists are cleared
-        so that tau_3 is disjoint from tau_2.
+        Conversation context persists from the previous stage (Stage 2 in the legacy
+        pipeline, otherwise Stage 1); only the trajectory lists are cleared so that
+        tau_3 is disjoint from the earlier stages.
         """
         logger.info("=== STARTING STAGE 3: Integrated Task Execution (tau_3) ===")
 
         # Clear trajectory lists so tau_3 contains only Stage 3 steps
         self.agent.clear_trajectory()
 
+        # Drop the Stage 1 addendum from the system message (Stage 2 already did this
+        # in the legacy pipeline)
+        if self._base_system_text and self.agent.history_messages:
+            self.agent.history_messages[0]["content"][0]["text"] = self._base_system_text
+
         user_query = task_config.get("question", "")
         stage3_instruction = (
             f"STAGE 3 (Integrated Task Execution): Final User Query: {user_query}\n"
-            f"Your Long-Term Memory M_t contains procedural knowledge built in Stage 1. "
+            f"Your Long-Term Memory M_t contains the knowledge built in Stage 1. "
             f"First call `Retrieve_memory` with keywords from the task to fetch relevant "
             f"techniques and schema access patterns. Then use those patterns to write and "
-            f"execute the final SQL query to generate the answer CSV file."
+            f"execute the final SQL query to generate the answer CSV file. "
+            f"If the conversation grows long, call `Summary_context` or `Filter_context` "
+            f"to shrink it before older messages are truncated."
         )
 
         self.agent.history_messages.append({
@@ -262,25 +324,30 @@ class AgeMemPipeline:
         distractors: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Runs the full 3-Stage rollout to produce unified trajectory tau = (tau_1, tau_2, tau_3).
+        Runs the full rollout to produce unified trajectory tau = (tau_1, tau_2, tau_3).
         M_t is reset at Stage 1 start unless preserve_initial_memory is True.
-        STM is hard-reset between Stage 1 and Stage 2.
-        Trajectory lists are cleared between Stage 2 and Stage 3 so each tau is disjoint.
+        Trajectory lists are cleared between stages so each tau is disjoint.
 
-        If `distractors` is provided, the same messages are injected in Stage 2
-        (for reproducibility across K rollouts of the same task).
+        With use_stage2=False (default) Stage 2 is skipped: tau_2 is empty and Stage 3
+        continues in Stage 1's context. With use_stage2=True the STM is hard-reset
+        between Stage 1 and Stage 2, and if `distractors` is provided the same messages
+        are injected in Stage 2 (for reproducibility across K rollouts of the same task).
         """
         start_time = time.time()
 
         tau_1 = self.run_stage_1(task_config, preserve_initial_memory=preserve_initial_memory)
 
         early_result_stage1 = self._discard_early_result("Stage 1")
-        tau_2 = self.run_stage_2(
-            task_config,
-            distractor_topic=task_config.get("type", "general"),
-            distractors=distractors,
-        )
-        early_result_stage2 = self._discard_early_result("Stage 2")
+        if self.use_stage2:
+            tau_2 = self.run_stage_2(
+                task_config,
+                distractor_topic=task_config.get("type", "general"),
+                distractors=distractors,
+            )
+            early_result_stage2 = self._discard_early_result("Stage 2")
+        else:
+            tau_2 = {"trajectory": []}
+            early_result_stage2 = False
         tau_3, done, result = self.run_stage_3(task_config)
 
         unified_trajectory = {

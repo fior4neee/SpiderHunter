@@ -1070,15 +1070,24 @@ class TestMemoryReward(unittest.TestCase):
         }
 
     def _calc(self, judge_reply="0.8"):
+        """Calculator with the judge-weighted memory reward (0.5 / 0.25 / 0.25)."""
         self.calls = []
         def judge(prompt):
             self.calls.append(prompt)
             return judge_reply
-        return CompositeRewardCalculator(judge_fn=judge)
+        return CompositeRewardCalculator(judge_fn=judge, w_storage=0.5, w_maintenance=0.25,
+                                         w_relevance=0.25)
 
-    def test_weights_default_to_50_25_25(self):
+    def test_memory_reward_defaults_to_relevance_only(self):
         rc = CompositeRewardCalculator()
-        self.assertEqual((rc.w_storage, rc.w_maintenance, rc.w_relevance), (0.5, 0.25, 0.25))
+        self.assertEqual((rc.w_storage, rc.w_maintenance, rc.w_relevance), (0.0, 0.0, 1.0))
+
+    def test_default_weights_never_call_the_judge(self):
+        calls = []
+        rc = CompositeRewardCalculator(judge_fn=lambda p: calls.append(p) or "0.9")
+        rc.compute_memory_reward(self._traj([], [self._mem("m1", "STRFTIME for year")]))
+        self.assertEqual(calls, [])
+        self.assertFalse(rc.last_memory_breakdown["storage_judged"])
 
     def test_only_added_memories_are_scored(self):
         from spider_agent.training import memory_reward as mr
@@ -1389,7 +1398,7 @@ class TestCorrectnessDominatesReward(unittest.TestCase):
 
     def test_defaults_satisfy_the_guarantee(self):
         rc = CompositeRewardCalculator()
-        self.assertEqual((rc.w_task, rc.w_context, rc.w_memory), (0.6, 0.2, 0.2))
+        self.assertEqual((rc.w_task, rc.w_context, rc.w_memory), (0.6, 0.0, 0.2))
         self.assertEqual((rc.P_rounds, rc.P_overflow), (-0.3, -0.2))
         gap = 2 * rc.w_task                      # R_task is +1 or -1
         everything_else = rc.w_context + rc.w_memory + abs(rc.P_rounds) + abs(rc.P_overflow)
@@ -1489,12 +1498,31 @@ class TestAnswerOnlyFromStage3(unittest.TestCase):
         pl.agent = MagicMock()
         pl.agent.memory_store.memories = {}
         pl.distractor_gen = MagicMock()
+        pl.use_stage2 = True
         pl.run_stage_1 = lambda *a, **k: order.append("s1") or {}
         pl.run_stage_2 = lambda *a, **k: order.append("s2") or {}
         pl.run_stage_3 = lambda *a, **k: order.append("s3") or ({}, True, "result.csv")
         pl._discard_early_result = lambda stage: order.append("discard " + stage) or False
         out = pl.run_unified_pipeline({"instance_id": "t", "question": "q"})
         self.assertEqual(order, ["s1", "discard Stage 1", "s2", "discard Stage 2", "s3"])
+        self.assertEqual(out["early_result_discarded"], {"stage_1": False, "stage_2": False})
+
+    def test_pipeline_without_stage_2_discards_only_after_stage_1(self):
+        from spider_agent.training.pipeline import AgeMemPipeline
+        pl = AgeMemPipeline.__new__(AgeMemPipeline)
+        order = []
+        pl.env = MagicMock()
+        pl.agent = MagicMock()
+        pl.agent.memory_store.memories = {}
+        pl.distractor_gen = MagicMock()
+        pl.use_stage2 = False
+        pl.run_stage_1 = lambda *a, **k: order.append("s1") or {}
+        pl.run_stage_2 = lambda *a, **k: order.append("s2") or {}
+        pl.run_stage_3 = lambda *a, **k: order.append("s3") or ({}, True, "result.csv")
+        pl._discard_early_result = lambda stage: order.append("discard " + stage) or False
+        out = pl.run_unified_pipeline({"instance_id": "t", "question": "q"})
+        self.assertEqual(order, ["s1", "discard Stage 1", "s3"])
+        self.assertEqual(out["tau_2"], {"trajectory": []})
         self.assertEqual(out["early_result_discarded"], {"stage_1": False, "stage_2": False})
 
     def test_stage2_prompt_tells_the_agent(self):
@@ -2101,6 +2129,325 @@ class TestSlimBatchData(unittest.TestCase):
         self.assertEqual(json.dumps(s1, sort_keys=True), json.dumps(s2, sort_keys=True))
         self.assertLess(len(json.dumps(slim[0]["processed_group"])),
                         len(json.dumps(pg)) / 50)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 action allow-list: context tools only
+# ---------------------------------------------------------------------------
+
+class TestStage2ActionLimit(unittest.TestCase):
+    """Stage 2 may only filter, summarise, retrieve and terminate."""
+
+    def _agent(self, planned_actions):
+        from spider_agent.agent.agents import AgeMemAgent
+
+        agent = AgeMemAgent.__new__(AgeMemAgent)
+        agent.env = MagicMock()
+        agent.env.step.side_effect = lambda action: ("env output", type(action).__name__ == "Terminate")
+        agent.max_steps = 10
+        agent.observations = []
+        agent.allowed_action_classes = None
+        queue = list(planned_actions)
+        agent.seen_obs = []
+
+        def fake_predict(obs):
+            agent.seen_obs.append(obs)
+            return "", queue.pop(0)
+
+        agent.predict = fake_predict
+        agent.execute_memory_action = MagicMock(return_value=("memory output", False))
+        return agent
+
+    def test_blocked_action_is_not_executed(self):
+        from spider_agent.agent.action import Bash, Filter_context, Terminate
+        from spider_agent.training.pipeline import STAGE2_ALLOWED_ACTIONS
+
+        agent = self._agent([Bash(code="cat DDL.csv"), Filter_context(criteria="weather"),
+                             Terminate(output="stage_2_complete")])
+        agent.allowed_action_classes = STAGE2_ALLOWED_ACTIONS
+        done, result = agent.run()
+
+        # Bash never reached the environment; only Terminate did
+        stepped = [c.args[0] for c in agent.env.step.call_args_list]
+        self.assertEqual([type(a).__name__ for a in stepped], ["Terminate"])
+        agent.execute_memory_action.assert_called_once()
+        # The agent was told Bash is unavailable and what it may use
+        self.assertIn("Bash is not available in this stage", agent.seen_obs[1])
+        self.assertIn("Filter_context", agent.seen_obs[1])
+
+    def test_blocked_actions_use_up_the_step_budget(self):
+        from spider_agent.agent.action import Bash
+        from spider_agent.training.pipeline import STAGE2_ALLOWED_ACTIONS
+
+        agent = self._agent([Bash(code=f"echo {i}") for i in range(10)])
+        agent.max_steps = 3
+        agent.allowed_action_classes = STAGE2_ALLOWED_ACTIONS
+        done, _ = agent.run()
+        self.assertFalse(done)
+        self.assertEqual(len(agent.seen_obs), 3)
+        agent.env.step.assert_not_called()
+
+    def test_no_limit_by_default(self):
+        from spider_agent.agent.action import Bash, Terminate
+
+        agent = self._agent([Bash(code="ls"), Terminate(output="x")])
+        agent.run()
+        self.assertEqual(agent.env.step.call_count, 2)
+
+    def test_pipeline_limits_stage2_only(self):
+        from spider_agent.training.pipeline import AgeMemPipeline, STAGE2_ALLOWED_ACTIONS
+        from spider_agent.agent.action import Bash, Filter_context, Summary_context, Retrieve_memory, Terminate
+
+        self.assertEqual(set(STAGE2_ALLOWED_ACTIONS),
+                         {Filter_context, Summary_context, Retrieve_memory, Terminate})
+        self.assertNotIn(Bash, STAGE2_ALLOWED_ACTIONS)
+
+        agent = MagicMock()
+        agent.allowed_action_classes = None
+        agent.history_messages = [
+            {"role": "system", "content": [{"type": "text", "text": "You are an agent. Question: What is X?"}]}
+        ]
+        agent.memory_store.memories = []
+        agent.get_trajectory.return_value = {"trajectory": []}
+        during = []
+        agent.run.side_effect = lambda on_step=None: (during.append(agent.allowed_action_classes), (False, ""))[1]
+
+        pipeline = AgeMemPipeline(agent=agent, env=MagicMock(), max_stage1_steps=1,
+                                  max_stage2_steps=1, max_stage3_steps=1)
+        task_config = {"question": "What is X?", "instance_id": "test"}
+        pipeline.run_stage_1(task_config)
+        pipeline.run_stage_2(task_config, distractors=[])
+        pipeline.run_stage_3(task_config)
+
+        # Stage 1: no limit, Stage 2: limited, Stage 3: limit lifted again
+        self.assertEqual(during, [None, STAGE2_ALLOWED_ACTIONS, None])
+
+
+class TestStepRelevance(unittest.TestCase):
+    """R_relevance credits each Add_memory / Retrieve_memory step with the gold-SQL
+    terms it brings in for the first time."""
+
+    GOLD = ("SELECT c.collision_date, STRFTIME('%Y', c.collision_date) AS yr "
+            "FROM collisions c WHERE c.pcf_violation_category IS NOT NULL")
+    # gold terms: collisions, STRFTIME, collision_date, pcf_violation_category
+
+    @staticmethod
+    def _mem(mid, content):
+        return {"memory_id": mid, "content": content, "metadata": {}, "timestamp": 0}
+
+    @staticmethod
+    def _added(mid):
+        return "Memory Added: {'status': 'success', 'memory_id': '%s', 'message': 'ok'}" % mid
+
+    @staticmethod
+    def _steps(pairs):
+        """pairs: (action, result the agent saw). Results become the next step's observation."""
+        steps, obs = [], "You are in the folder now."
+        for action, result in pairs:
+            steps.append({"observation": obs, "response": "r", "action": action})
+            obs = result
+        steps.append({"observation": obs, "response": "r", "action": "Terminate(output='x')"})
+        return steps
+
+    def _traj(self, initial, final, s1=(), s3=(), gold=GOLD):
+        return {"question": "q", "final_done": True, "gold_sql": gold,
+                "initial_memory_store": initial,
+                "tau_1": {"trajectory": self._steps(s1), "memory_store": final},
+                "tau_2": {"trajectory": []},
+                "tau_3": {"trajectory": self._steps(s3), "memory_store": final}}
+
+    def _score(self, traj):
+        from spider_agent.training import memory_reward as mr
+        return mr.step_relevance(traj, traj["gold_sql"])
+
+    def test_gold_terms_of_the_fixture(self):
+        from spider_agent.training import memory_reward as mr
+        t = mr.extract_gold_terms(self.GOLD)
+        self.assertEqual(sorted(x.lower() for x in t["tables"] + t["functions"] + t["columns"]),
+                         ["collision_date", "collisions", "pcf_violation_category", "strftime"])
+
+    def test_each_add_scores_only_the_terms_it_adds(self):
+        m1 = self._mem("mem_1", "collisions has collision_date (TEXT)")
+        m2 = self._mem("mem_2", "collisions.collision_date and pcf_violation_category")
+        m3 = self._mem("mem_3", "collision_date again, nothing new")
+        t = self._traj([], [m1, m2, m3], s1=[
+            ('Add_memory(content="collisions has collision_date (TEXT)")', self._added("mem_1")),
+            ('Add_memory(content="collisions.collision_date and pcf_violation_category")', self._added("mem_2")),
+            ('Add_memory(content="collision_date again, nothing new")', self._added("mem_3")),
+        ])
+        score, info = self._score(t)
+        self.assertEqual([s["score"] for s in info["steps"]], [0.5, 0.25, 0.0])
+        self.assertEqual(score, 0.75)
+        self.assertEqual(info["add_score"], 0.75)
+        self.assertEqual(info["retrieve_score"], 0.0)
+        self.assertEqual([(s["stage"], s["step_idx"], s["action"]) for s in info["steps"]],
+                         [("tau_1", 0, "Add_memory"), ("tau_1", 1, "Add_memory"), ("tau_1", 2, "Add_memory")])
+
+    def test_rejected_duplicate_scores_zero(self):
+        t = self._traj([], [], s1=[
+            ('Add_memory(content="collisions has collision_date")',
+             "[M_t DUPLICATE REJECTED] too close to mem_old"),
+        ])
+        score, info = self._score(t)
+        self.assertEqual(score, 0.0)
+        self.assertEqual(info["steps"][0]["score"], 0.0)
+
+    def test_memory_deleted_later_scores_zero(self):
+        # mem_1 was added, then deleted: it is not in the final store
+        t = self._traj([], [], s1=[
+            ('Add_memory(content="collisions has collision_date")', self._added("mem_1")),
+            ('Delete_memory(memory_id="mem_1", confirmation=True)', "Memory Deleted: {'status': 'success'}"),
+        ])
+        score, info = self._score(t)
+        self.assertEqual(score, 0.0)
+        self.assertEqual(len(info["steps"]), 1)             # Delete_memory is not scored
+
+    def test_retrieve_scores_terms_from_the_returned_memories(self):
+        bank = [self._mem("mem_old", "Use STRFTIME('%Y', collision_date) for the year")]
+        m1 = self._mem("mem_1", "collisions has collision_date")
+        t = self._traj(bank, bank + [m1],
+                       s1=[('Add_memory(content="collisions has collision_date")', self._added("mem_1"))],
+                       s3=[('Retrieve_memory(query="year of collision", top_k=3)',
+                            "Retrieved Memories from M_t:\n[mem_old] (score: 0.7): Use STRFTIME('%Y', collision_date) "
+                            "for the year\n[mem_1] (score: 0.6): collisions has collision_date")])
+        score, info = self._score(t)
+        # the add covered collisions + collision_date; the retrieval adds only STRFTIME
+        self.assertEqual([(s["action"], s["new_terms"]) for s in info["steps"]],
+                         [("Add_memory", ["collisions", "collision_date"]), ("Retrieve_memory", ["STRFTIME"])])
+        self.assertEqual((info["add_score"], info["retrieve_score"], score), (0.5, 0.25, 0.75))
+
+    def test_empty_retrieval_scores_zero(self):
+        t = self._traj([], [], s3=[('Retrieve_memory(query="x", top_k=3)',
+                                    "Memory Retrieval: No matching entries found in M_t.")])
+        score, info = self._score(t)
+        self.assertEqual((score, info["steps"][0]["score"]), (0.0, 0.0))
+
+    def test_add_on_the_last_step_of_a_stage_is_matched_by_text(self):
+        m1 = self._mem("mem_1", "collisions has collision_date")
+        t = self._traj([], [m1])
+        t["tau_1"]["trajectory"] = [{"observation": "o", "response": "r",
+                                     "action": 'Add_memory(content="collisions has collision_date")'}]
+        score, _ = self._score(t)
+        self.assertEqual(score, 0.5)
+
+    def test_total_never_exceeds_one(self):
+        full = "collisions collision_date pcf_violation_category STRFTIME"
+        m1, m2 = self._mem("mem_1", full), self._mem("mem_2", full + " again")
+        t = self._traj([], [m1, m2],
+                       s1=[('Add_memory(content="a")', self._added("mem_1")),
+                           ('Add_memory(content="b")', self._added("mem_2"))],
+                       s3=[('Retrieve_memory(query="x")', "Retrieved Memories from M_t:\n[mem_1] (score: 1): " + full)])
+        score, info = self._score(t)
+        self.assertEqual(score, 1.0)
+        self.assertEqual([s["score"] for s in info["steps"]], [1.0, 0.0, 0.0])
+
+    def test_reward_uses_step_relevance_and_exposes_the_steps(self):
+        m1 = self._mem("mem_1", "collisions has collision_date")
+        t = self._traj([], [m1], s1=[('Add_memory(content="collisions has collision_date")', self._added("mem_1"))])
+        rc = CompositeRewardCalculator()
+        self.assertEqual(rc.compute_memory_reward(t), 0.5)
+        bd = rc.last_memory_breakdown
+        self.assertEqual((bd["r_relevance"], bd["r_relevance_add"], bd["r_relevance_retrieve"]), (0.5, 0.5, 0.0))
+        self.assertEqual(bd["relevance_steps"][0]["new_terms"], ["collisions", "collision_date"])
+        self.assertEqual((bd["gold_terms"], bd["gold_terms_matched"]), (4, 2))
+
+    def test_no_gold_sql_is_neutral(self):
+        m1 = self._mem("mem_1", "collisions has collision_date")
+        t = self._traj([], [m1], s1=[('Add_memory(content="x")', self._added("mem_1"))], gold="")
+        rc = CompositeRewardCalculator()
+        self.assertEqual(rc.compute_memory_reward(t), 0.5)
+        self.assertEqual(rc.last_memory_breakdown["relevance_steps"], [])
+
+
+class TestContextRewardOffByDefault(unittest.TestCase):
+    def _traj(self):
+        step = {"observation": "o" * 400, "response": "r", "action": "Filter_context(criteria='x')"}
+        return {"question": "q", "final_done": True, "initial_memory_store": [],
+                "tau_1": {"trajectory": [dict(step)]}, "tau_2": {"trajectory": [dict(step)]},
+                "tau_3": {"trajectory": [dict(step)]}}
+
+    def test_context_reward_is_not_computed_or_counted(self):
+        rc = CompositeRewardCalculator()
+        rc.compute_context_reward = MagicMock(side_effect=AssertionError("should not be called"))
+        total, bd = rc.calculate_reward(self._traj(), {"exec_acc": 1.0, "success": True})
+        self.assertEqual(bd["r_context"], 0.0)
+        self.assertAlmostEqual(total, rc.w_task * 1.0 + rc.w_memory * bd["r_memory"] + bd["p_penalty"])
+
+    def test_context_reward_still_available_with_a_weight(self):
+        rc = CompositeRewardCalculator(w_context=0.2)
+        _, bd = rc.calculate_reward(self._traj(), {"exec_acc": 1.0, "success": True})
+        self.assertGreater(bd["r_context"], 0.0)
+
+    def test_memory_overflow_penalty_is_kept(self):
+        rc = CompositeRewardCalculator()
+        big = [{"memory_id": "mem_big", "content": "x" * (rc.T_max_memory * 4 + 40), "metadata": {}}]
+        t = self._traj()
+        t["tau_1"]["memory_store"] = big
+        _, bd = rc.calculate_reward(t, {"exec_acc": 1.0, "success": True})
+        self.assertEqual(bd["p_penalty"], rc.P_overflow)
+
+
+class TestPipelineWithoutStage2(unittest.TestCase):
+    """Default pipeline: question visible in Stage 1, no Stage 2, no context reset."""
+
+    BASE = "You are an agent. Question: What is X?"
+
+    def _pipeline(self, **kw):
+        from spider_agent.training.pipeline import AgeMemPipeline
+        agent = MagicMock()
+        agent.history_messages = [{"role": "system", "content": [{"type": "text", "text": self.BASE}]}]
+        agent.memory_store = MagicMock()
+        agent.memory_store.memories = []
+        agent.get_trajectory.return_value = {"trajectory": []}
+        agent.run.return_value = (False, "")
+        pipeline = AgeMemPipeline(agent=agent, env=MagicMock(), max_stage1_steps=1,
+                                  max_stage2_steps=1, max_stage3_steps=1, **kw)
+        pipeline._discard_early_result = lambda stage: False
+        return pipeline, agent
+
+    TASK = {"question": "What is X?", "instance_id": "test"}
+
+    def test_stage_2_is_off_by_default(self):
+        pipeline, _ = self._pipeline()
+        self.assertFalse(pipeline.use_stage2)
+
+    def test_stage_1_keeps_the_question(self):
+        from spider_agent.training.pipeline import STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM
+        pipeline, agent = self._pipeline()
+        seen = {}
+        agent.run.side_effect = lambda on_step=None: seen.setdefault(
+            "sys", agent.history_messages[0]["content"][0]["text"]) and (False, "")
+        pipeline.run_stage_1(self.TASK)
+        self.assertIn("What is X?", seen["sys"])
+        self.assertIn(STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM.strip()[:60], seen["sys"])
+        self.assertNotIn("withheld", seen["sys"])
+
+    def test_legacy_stage_1_still_hides_the_question(self):
+        pipeline, agent = self._pipeline(use_stage2=True)
+        pipeline.run_stage_1(self.TASK)
+        text = agent.history_messages[0]["content"][0]["text"]
+        self.assertNotIn("What is X?", text)
+        self.assertIn("STAGE 1: ACTIVE LTM CONSTRUCTION", text)
+
+    def test_unified_run_skips_stage_2_and_keeps_the_context(self):
+        pipeline, agent = self._pipeline()
+        pipeline.run_stage_2 = MagicMock(side_effect=AssertionError("Stage 2 must not run"))
+        out = pipeline.run_unified_pipeline(self.TASK)
+        agent.reset_stm.assert_not_called()
+        self.assertEqual(agent.run.call_count, 2)                       # Stage 1 and Stage 3
+        self.assertEqual(out["tau_2"], {"trajectory": []})
+        # Stage 3 runs on the clean system message, with the question in its instruction
+        self.assertEqual(agent.history_messages[0]["content"][0]["text"], self.BASE)
+        s3 = agent.history_messages[-1]["content"][0]["text"]
+        self.assertIn("Final User Query: What is X?", s3)
+        self.assertIn("Summary_context", s3)
+        self.assertIn("Filter_context", s3)
+
+    def test_unified_run_with_stage_2_resets_the_context(self):
+        pipeline, agent = self._pipeline(use_stage2=True)
+        pipeline.run_unified_pipeline(self.TASK, distractors=[])
+        agent.reset_stm.assert_called_once()
+        self.assertEqual(agent.run.call_count, 3)
 
 
 if __name__ == "__main__":

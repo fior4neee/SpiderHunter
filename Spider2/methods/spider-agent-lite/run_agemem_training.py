@@ -780,8 +780,9 @@ def _run_single_rollout(
     distractors: Optional[List[Dict[str, Any]]] = None,
     progress_callback=None,
     temperature: float = 0.9,
+    use_stage2: bool = False,
 ) -> Dict[str, Any]:
-    """Run one complete 3-stage AgeMem rollout. Thread-safe."""
+    """Run one complete AgeMem rollout (Stage 2 only with use_stage2). Thread-safe."""
     logger.info(f"--- Rollout {k+1}/{num_rollouts_K} for Task {instance_id} ---")
 
     env_config = {
@@ -837,6 +838,7 @@ def _run_single_rollout(
         max_stage2_steps=s2_steps,
         max_stage3_steps=s3_steps,
         on_progress=_on_progress,
+        use_stage2=use_stage2,
     )
 
     try:
@@ -893,6 +895,7 @@ def run_grpo_training_loop(
     resume: bool = False,
     initial_memory_store: Optional[str] = None,
     gold_dir: Optional[str] = None,
+    use_stage2: bool = False,
     beta: float = 0.1,
     train: bool = False,
     learning_rate: float = 1e-5,
@@ -916,7 +919,7 @@ def run_grpo_training_loop(
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
     s3_steps = max_stage3_steps if max_stage3_steps is not None else 30
 
-    logger.info(f"Stage step budgets: S1={s1_steps}, S2={s2_steps}, S3={s3_steps}")
+    logger.info(f"Stage step budgets: S1={s1_steps}, S2={s2_steps if use_stage2 else 'off'}, S3={s3_steps}")
     logger.info(f"Rollouts per task: K={num_rollouts_K}, temperature={temperature}")
     logger.info(f"Training output directory: {output_dir}")
     if initial_memory_store:
@@ -1015,11 +1018,12 @@ def run_grpo_training_loop(
             break
 
         # Generate distractors once for this task, shared across all K rollouts
+        # (only Stage 2 uses them)
         task_distractors = distractor_gen.generate_distractors(
             target_query=task.get("question", ""),
             num_distractors=4,
             topic=task.get("type", "general"),
-        )
+        ) if use_stage2 else None
 
         group_trajectories = [None] * num_rollouts_K
         eval_results = [None] * num_rollouts_K
@@ -1042,6 +1046,7 @@ def run_grpo_training_loop(
                     s1_steps, s2_steps, s3_steps,
                     initial_memory_store, memory_store_file, gold_dir,
                     task_distractors, _progress_callback, temperature,
+                    use_stage2,
                 ): k
                 for k in range(num_rollouts_K)
             }
@@ -1338,6 +1343,10 @@ def main():
     parser.add_argument("--max_stage1_steps", type=int, default=None)
     parser.add_argument("--max_stage2_steps", type=int, default=None)
     parser.add_argument("--max_stage3_steps", type=int, default=None)
+    parser.add_argument("--stage2", action="store_true", default=False,
+                        help="Run the legacy three-stage rollout: question hidden in Stage 1, "
+                             "context reset, then the Stage 2 distractor exercise. Off by default: "
+                             "Stage 1 sees the question and Stage 3 continues in its context.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--initial_memory_store", type=str, default=None)
     parser.add_argument("--gold_dir", type=str, default="../../spider2-lite/evaluation_suite/gold")
@@ -1544,6 +1553,7 @@ def main():
         max_stage1_steps=args.max_stage1_steps,
         max_stage2_steps=args.max_stage2_steps,
         max_stage3_steps=args.max_stage3_steps,
+        use_stage2=args.stage2,
         resume=args.resume,
         initial_memory_store=args.initial_memory_store,
         gold_dir=os.path.abspath(args.gold_dir),
