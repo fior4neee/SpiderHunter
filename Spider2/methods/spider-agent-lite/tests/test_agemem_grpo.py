@@ -849,71 +849,107 @@ class TestHardTruncationDirection(unittest.TestCase):
 
 
 class TestTrainingStepCap(unittest.TestCase):
-    """Per-task cap on training steps, favouring memory-tool and final-answer steps."""
+    """Which steps of a task are trained: Stage 3 solve steps, plan steps, memory steps with credit."""
 
     @staticmethod
-    def _make(rollouts=4, s1=6, s2=4, s3=10):
+    def _make(rollouts=4, s1=6, s2=3, s3=8):
         cands = []
         for r in range(rollouts):
-            for t in range(s1):
-                act = "Add_memory(content='x')" if t % 2 else "LOCAL_DB_SQL(q)"
-                cands.append({"rollout": r, "stage": "tau_1", "step_idx": t, "action": act})
+            adv = 0.5 if r % 2 == 0 else -0.5
+            def add(stage, t, action, **kw):
+                cands.append(dict({"rollout": r, "stage": stage, "step_idx": t, "action": action,
+                                   "advantage": adv, "prompt_chars": 1000}, **kw))
+            for t in range(s1 - 1):
+                if t % 2:
+                    add("tau_1", t, "Add_memory(content='x')", memory_score=0.25 if t == 1 else 0.0)
+                else:
+                    add("tau_1", t, "LOCAL_DB_SQL(q)")
+            add("tau_1", s1 - 1, "Terminate(output='stage_1_complete')")
             for t in range(s2):
-                cands.append({"rollout": r, "stage": "tau_2", "step_idx": t,
-                              "action": "Filter_context(ids=[1])"})
-            for t in range(s3):
-                act = "Terminate(output='result.csv')" if t == s3 - 1 else "LOCAL_DB_SQL(q)"
-                cands.append({"rollout": r, "stage": "tau_3", "step_idx": t, "action": act})
+                add("tau_2", t, "Submit_plan(plan={})" if t else "LOCAL_DB_SQL(q)")
+            add("tau_3", 0, "Retrieve_memory(query='x')", memory_score=0.5)
+            for t in range(1, s3 - 1):
+                add("tau_3", t, "LOCAL_DB_SQL(q)")
+            add("tau_3", s3 - 1, "Terminate(output='result.csv')")
         return cands
 
-    def test_no_cap_returns_everything(self):
+    def _select(self, cands=None, cap=20, **kw):
         from run_agemem_training import select_training_steps
-        cands = self._make()
-        self.assertEqual(len(select_training_steps(cands, 0)), len(cands))
-        self.assertEqual(len(select_training_steps(cands, 10_000)), len(cands))
+        return select_training_steps(self._make() if cands is None else cands, cap, seed="t", **kw)
 
-    def test_cap_size_and_order(self):
-        from run_agemem_training import select_training_steps
-        cands = self._make()
-        for i, c in enumerate(cands):
-            c["pos"] = i
-        out = select_training_steps(cands, 20, seed="t")
+    def test_classes(self):
+        from run_agemem_training import classify_training_step as cls
+        c = lambda stage, action, idx=0, adv=0.5, score=0.0: {
+            "stage": stage, "action": action, "step_idx": idx, "advantage": adv, "memory_score": score}
+        self.assertEqual(cls(c("tau_3", "BIGQUERY_EXEC_SQL(q)"), 5), "solve")
+        self.assertEqual(cls(c("tau_3", "Submit_plan(plan={})"), 5), "solve")
+        self.assertEqual(cls(c("tau_3", "Bash(code='python solve.py')"), 5), "solve")
+        self.assertEqual(cls(c("tau_3", "Terminate(output='r')", idx=5), 5), "solve")
+        self.assertIsNone(cls(c("tau_3", "Terminate(output='r')", idx=2), 5))     # answer-check retry
+        self.assertIsNone(cls(c("tau_1", "Terminate(output='s1')"), 5))
+        self.assertEqual(cls(c("tau_2", "Submit_plan(plan={})"), 5), "plan")
+        self.assertEqual(cls(c("tau_2", "LOCAL_DB_SQL(q)"), 5), "plan")
+        self.assertEqual(cls(c("tau_1", "LOCAL_DB_SQL(q)"), 5), "other")
+        self.assertEqual(cls(c("tau_3", "Summary_context(span='all')"), 5), "other")
+        self.assertEqual(cls(c("tau_1", "Add_memory(content='x')", score=0.2), 5), "memory")
+        self.assertEqual(cls(c("tau_3", "Retrieve_memory(query='x')", score=0.2), 5), "memory")
+        self.assertIsNone(cls(c("tau_1", "Add_memory(content='x')", score=0.0), 5))
+        self.assertIsNone(cls(c("tau_1", "Add_memory(content='x')", score=0.2, adv=-0.3), 5))
+        for a in ("Update_memory(memory_id='m')", "Delete_memory(memory_id='m')", "None"):
+            self.assertIsNone(cls(c("tau_1", a), 5))
+
+    def test_no_cap_still_drops_untrained_steps(self):
+        out = self._select(cap=0)
+        self.assertTrue(all(c["select_class"] in ("solve", "plan", "memory", "other") for c in out))
+        acts = [c["action"] for c in out]
+        self.assertNotIn("Terminate(output='stage_1_complete')", acts)
+        # memory steps: only credited ones, only from positive-advantage rollouts (r0, r2)
+        mem = [c for c in out if c["select_class"] == "memory"]
+        self.assertEqual({c["rollout"] for c in mem}, {0, 2})
+        self.assertEqual(len(mem), 4)                       # one Add (0.25) + one Retrieve (0.5) each
+        self.assertEqual(sum(a.startswith("Terminate") for a in acts), 4)   # one final Terminate per rollout
+
+    def test_cap_shares_and_balance(self):
+        out = self._select()
         self.assertEqual(len(out), 20)
-        self.assertEqual([c["pos"] for c in out], sorted(c["pos"] for c in out))
+        counts = {}
+        for c in out:
+            counts[c["select_class"]] = counts.get(c["select_class"], 0) + 1
+        self.assertEqual(counts, {"solve": 12, "plan": 4, "memory": 4})
+        for cls in ("solve", "plan"):
+            per = [sum(1 for c in out if c["select_class"] == cls and c["rollout"] == r) for r in range(4)]
+            self.assertEqual(max(per) - min(per), 0)
+        self.assertEqual(out, sorted(out, key=lambda c: (c["rollout"], c["stage"], c["step_idx"])))
 
-    def test_favours_final_and_memory_over_sql(self):
-        from run_agemem_training import select_training_steps
-        out = select_training_steps(self._make(), 20, seed="t")
-        classes = [c["select_class"] for c in out]
-        self.assertEqual(classes.count("final"), 6)      # 30% of 20
-        self.assertEqual(classes.count("memory"), 14)    # plenty of memory steps available
-        self.assertEqual(classes.count("other"), 0)
+    def test_solve_order_is_last_query_then_terminate_then_earlier(self):
+        out = self._select(cap=10)                          # 6 solve -> first picks of each rollout
+        solve = [c for c in out if c["select_class"] == "solve"]
+        self.assertTrue(all(c["step_idx"] in (6, 7) for c in solve))
+        self.assertEqual(sum(c["step_idx"] == 6 for c in solve), 4)     # last query of every rollout first
 
-    def test_final_steps_include_each_rollouts_terminate(self):
-        from run_agemem_training import select_training_steps
-        out = select_training_steps(self._make(), 20, seed="t")
-        terminated = {c["rollout"] for c in out if c["action"].startswith("Terminate")}
-        self.assertEqual(terminated, {0, 1, 2, 3})
-
-    def test_every_rollout_represented(self):
-        from run_agemem_training import select_training_steps
-        out = select_training_steps(self._make(), 20, seed="t")
-        per_rollout = [sum(1 for c in out if c["rollout"] == r) for r in range(4)]
-        self.assertTrue(all(n >= 4 for n in per_rollout), per_rollout)
-
-    def test_unused_quota_flows_to_other_steps(self):
-        from run_agemem_training import select_training_steps
-        cands = [{"rollout": r, "stage": "tau_1", "step_idx": t, "action": "LOCAL_DB_SQL(q)"}
-                 for r in range(2) for t in range(30)]
-        out = select_training_steps(cands, 20, seed="t")
+    def test_unused_quota_flows_to_other_classes(self):
+        cands = [c for c in self._make() if c["stage"] != "tau_2"]      # no plan steps
+        out = self._select(cands)
+        counts = {}
+        for c in out:
+            counts[c["select_class"]] = counts.get(c["select_class"], 0) + 1
         self.assertEqual(len(out), 20)
-        self.assertTrue(all(c["select_class"] == "other" for c in out))
+        self.assertEqual(counts, {"solve": 16, "memory": 4})
 
-    def test_deterministic_for_same_seed(self):
-        from run_agemem_training import select_training_steps
-        a = [(c["rollout"], c["stage"], c["step_idx"]) for c in select_training_steps(self._make(), 20, seed="x")]
-        b = [(c["rollout"], c["stage"], c["step_idx"]) for c in select_training_steps(self._make(), 20, seed="x")]
-        self.assertEqual(a, b)
+    def test_prompts_too_long_for_the_trainer_are_dropped(self):
+        cands = self._make()
+        for c in cands:
+            if c["rollout"] == 0 and c["stage"] == "tau_3":
+                c["prompt_chars"] = 90_000
+        out = self._select(cands, cap=0)
+        self.assertFalse(any(c["rollout"] == 0 and c["stage"] == "tau_3" for c in out))
+        self.assertTrue(any(c["select_class"] == "too_long" for c in cands))
+        self.assertTrue(any(c["rollout"] == 0 for c in self._select(cands, cap=0, max_prompt_chars=None)
+                            if c["stage"] == "tau_3"))
+
+    def test_selection_is_deterministic(self):
+        key = lambda out: [(c["rollout"], c["stage"], c["step_idx"]) for c in out]
+        self.assertEqual(key(self._select(cap=14)), key(self._select(cap=14)))
 
 
 class TestCheckpointPull(unittest.TestCase):

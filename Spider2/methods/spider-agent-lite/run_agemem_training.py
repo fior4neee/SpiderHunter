@@ -168,63 +168,107 @@ def all_rollouts_correct(eval_results) -> bool:
             and all(float(e.get("exec_acc", 0.0)) >= 1.0 for e in results))
 
 
+# Longest prompt (in characters) a training step may have. Longer sequences run the
+# trainer GPU out of memory and are skipped there anyway (~3 characters per token).
+MAX_TRAIN_PROMPT_CHARS = 72000
+
+_SCORED_MEMORY_RE = re.compile(r"^(?:Add_memory|Retrieve_memory)\b")
+_UNTRAINED_RE = re.compile(r"^(?:Update_memory|Delete_memory|None)\b")
+
+
+def classify_training_step(c: Dict[str, Any], last_tau3_idx: Optional[int]) -> Optional[str]:
+    """Training class of one candidate step, or None if it is never trained.
+
+      solve   Stage 3 steps that plan, query, write or finish the answer (Submit_plan,
+              SQL, scripts and file edits, the final Terminate)
+      plan    plan-stage steps (Submit_plan and the SQL run to confirm a plan)
+      memory  Add_memory / Retrieve_memory steps that brought in gold terms
+              (memory_score > 0), and only from rollouts with a positive advantage:
+              a useful memory in a rollout that then failed is not pushed down
+      other   remaining exploration SQL and context tools
+
+    Never trained: Add_memory / Retrieve_memory with no credit, Update_memory,
+    Delete_memory, unparsed steps, and every Terminate except the one that ends Stage 3.
+    """
+    action = str(c.get("action", ""))
+    stage = c.get("stage")
+    if _UNTRAINED_RE.match(action):
+        return None
+    if action.startswith("Terminate"):
+        return "solve" if stage == "tau_3" and c.get("step_idx") == last_tau3_idx else None
+    if _SCORED_MEMORY_RE.match(action):
+        if float(c.get("memory_score") or 0.0) > 0 and float(c.get("advantage") or 0.0) > 0:
+            return "memory"
+        return None
+    if action.startswith(("Summary_context", "Filter_context")):
+        return "other"
+    if stage == "tau_3":
+        return "solve"
+    if stage == "tau_2":
+        return "plan"
+    return "other"
+
+
 def select_training_steps(
     candidates: List[Dict[str, Any]],
     max_steps: int,
-    final_steps_per_rollout: int = 3,
-    final_share: float = 0.3,
+    solve_share: float = 0.6,
+    plan_share: float = 0.2,
     seed: Any = 0,
+    max_prompt_chars: Optional[int] = MAX_TRAIN_PROMPT_CHARS,
 ) -> List[Dict[str, Any]]:
-    """Cap the per-task training set at ``max_steps``, favouring memory-tool and
-    final-answer steps.
+    """Choose the steps of one task to train on.
 
-    Each candidate carries ``rollout``, ``stage``, ``step_idx`` and ``action``.
-    Classes, in priority order:
-      final  — the last ``final_steps_per_rollout`` Stage 3 steps of each rollout
-      memory — memory / context tool calls (MEMORY_TOOL_ACTIONS)
-      other  — everything else (mostly SQL exploration)
-    Up to ``final_share`` of the cap is reserved for final steps, the rest goes to
-    memory steps, and unused quota flows to the next class. Within a class, steps
-    are taken round-robin across rollouts so every rollout (positive and negative
-    advantage) stays represented. Original order is preserved in the result.
+    Each candidate carries ``rollout``, ``stage``, ``step_idx``, ``action``,
+    ``advantage`` and optionally ``memory_score`` and ``prompt_chars``. Steps are
+    classified by classify_training_step; unclassified steps and steps whose prompt is
+    longer than ``max_prompt_chars`` are dropped. If more than ``max_steps`` remain
+    (0 or None = no cap), ``solve_share`` of the cap goes to solve steps,
+    ``plan_share`` to plan steps and the rest to memory steps; unused quota flows to
+    solve, plan, memory, then other. Within a class steps are taken round-robin across
+    rollouts, so passing and failing rollouts both stay represented:
+      solve   per rollout: the last non-Terminate step, the final Terminate, then
+              earlier steps from latest to earliest
+      plan    latest first (the accepted plan before the rejected ones)
+      memory  highest memory_score first
+      other   random
+    Original order is preserved in the result.
     """
-    if max_steps is None or max_steps <= 0 or len(candidates) <= max_steps:
-        for c in candidates:
-            c.setdefault("select_class", "all")
-        return candidates
-
     import random
     rng = random.Random(str(seed))
 
-    last_tau3: Dict[Any, List[int]] = {}
-    for i, c in enumerate(candidates):
+    last_tau3: Dict[Any, int] = {}
+    for c in candidates:
         if c.get("stage") == "tau_3":
-            last_tau3.setdefault(c.get("rollout"), []).append(i)
-    final_idx = set()
-    for idxs in last_tau3.values():
-        final_idx.update(idxs[-final_steps_per_rollout:])
+            last_tau3[c.get("rollout")] = max(last_tau3.get(c.get("rollout"), -1), int(c.get("step_idx") or 0))
 
-    classes: Dict[str, Dict[Any, List[int]]] = {"final": {}, "memory": {}, "other": {}}
+    classes: Dict[str, Dict[Any, List[int]]] = {"solve": {}, "plan": {}, "memory": {}, "other": {}}
     for i, c in enumerate(candidates):
-        if i in final_idx:
-            cls = "final"
-        elif _MEMORY_ACTION_RE.match(str(c.get("action", ""))):
-            cls = "memory"
-        else:
-            cls = "other"
-        c["select_class"] = cls
-        classes[cls].setdefault(c.get("rollout"), []).append(i)
+        cls = classify_training_step(c, last_tau3.get(c.get("rollout")))
+        too_long = (max_prompt_chars and c.get("prompt_chars") is not None
+                    and c["prompt_chars"] > max_prompt_chars)
+        c["select_class"] = "too_long" if (cls and too_long) else (cls or "dropped")
+        if cls and not too_long:
+            classes[cls].setdefault(c.get("rollout"), []).append(i)
 
-    # Order inside each rollout: final = latest first; memory / other = random
-    for r, idxs in classes["final"].items():
-        idxs.reverse()
-    for cls in ("memory", "other"):
-        for r in sorted(classes[cls], key=str):
-            rng.shuffle(classes[cls][r])
+    kept = sorted(i for per in classes.values() for idxs in per.values() for i in idxs)
+    if max_steps is None or max_steps <= 0 or len(kept) <= max_steps:
+        return [candidates[i] for i in kept]
 
-    def round_robin(per_rollout: Dict[Any, List[int]], quota: int) -> List[int]:
+    for r, idxs in classes["solve"].items():
+        idxs.sort(key=lambda i: candidates[i]["step_idx"], reverse=True)
+        if len(idxs) > 1 and str(candidates[idxs[0]].get("action", "")).startswith("Terminate"):
+            idxs[0], idxs[1] = idxs[1], idxs[0]
+    for r, idxs in classes["plan"].items():
+        idxs.sort(key=lambda i: candidates[i]["step_idx"], reverse=True)
+    for r, idxs in classes["memory"].items():
+        idxs.sort(key=lambda i: -float(candidates[i].get("memory_score") or 0.0))
+    for r in sorted(classes["other"], key=str):
+        rng.shuffle(classes["other"][r])
+
+    def round_robin(per_rollout: Dict[Any, List[int]], quota: int, taken: set) -> List[int]:
         picked = []
-        queues = [list(per_rollout[r]) for r in sorted(per_rollout, key=str)]
+        queues = [[i for i in per_rollout[r] if i not in taken] for r in sorted(per_rollout, key=str)]
         while quota > 0 and any(queues):
             for q in queues:
                 if q and quota > 0:
@@ -233,13 +277,15 @@ def select_training_steps(
         return picked
 
     chosen: List[int] = []
-    final_quota = max(1, int(round(max_steps * final_share)))
-    chosen += round_robin(classes["final"], final_quota)
-    chosen += round_robin(classes["memory"], max_steps - len(chosen))
-    if len(chosen) < max_steps:
-        left = {r: [i for i in idxs if i not in set(chosen)] for r, idxs in classes["final"].items()}
-        chosen += round_robin(left, max_steps - len(chosen))
-    chosen += round_robin(classes["other"], max_steps - len(chosen))
+    solve_quota = max(1, int(round(max_steps * solve_share)))
+    plan_quota = int(round(max_steps * plan_share))
+    chosen += round_robin(classes["solve"], solve_quota, set(chosen))
+    chosen += round_robin(classes["plan"], plan_quota, set(chosen))
+    chosen += round_robin(classes["memory"], max_steps - len(chosen), set(chosen))
+    for cls in ("solve", "plan", "memory", "other"):
+        if len(chosen) >= max_steps:
+            break
+        chosen += round_robin(classes[cls], max_steps - len(chosen), set(chosen))
 
     return [candidates[i] for i in sorted(chosen)]
 
@@ -1125,6 +1171,11 @@ def run_grpo_training_loop(
             _bash_skip = re.compile(r'^Bash\(code=["\'](?:ls|cat|head|tail|grep|wc|echo|pwd|cd|find|file|du|df)\b', re.IGNORECASE)
             skipped_steps = 0
             for rollout_idx, (r_k, A_T, annotated_steps) in enumerate(processed_group):
+                # Per-step memory credit (gold terms each Add / Retrieve step brought in)
+                bd = (grpo_engine.last_breakdowns[rollout_idx]
+                      if rollout_idx < len(getattr(grpo_engine, "last_breakdowns", []) or []) else {})
+                memory_scores = {(m.get("stage"), m.get("step_idx")): m.get("score", 0.0)
+                                 for m in (bd.get("memory", {}) or {}).get("relevance_steps", []) or []}
                 for step in annotated_steps:
                     action_str = step.get("action", "")
                     if _bash_skip.search(action_str):
@@ -1142,6 +1193,8 @@ def run_grpo_training_loop(
                             "stage": step.get("stage"),
                             "step_idx": step.get("step_idx"),
                             "action": action_str,
+                            "memory_score": memory_scores.get((step.get("stage"), step.get("step_idx")), 0.0),
+                            "prompt_chars": sum(len(str(m.get("content", ""))) for m in msgs),
                         })
             if skipped_steps:
                 logger.info(f"Filtered out {skipped_steps} exploratory Bash steps")
@@ -1150,15 +1203,14 @@ def run_grpo_training_loop(
             experience_buffer = select_training_steps(
                 experience_buffer, max_train_steps, seed=instance_id,
             )
-            if len(experience_buffer) < total_candidates:
-                counts = {}
-                for e in experience_buffer:
-                    counts[e.get("select_class", "?")] = counts.get(e.get("select_class", "?"), 0) + 1
-                logger.info(
-                    f"Selected {len(experience_buffer)}/{total_candidates} steps for training "
-                    f"(cap={max_train_steps}; final={counts.get('final', 0)}, "
-                    f"memory={counts.get('memory', 0)}, other={counts.get('other', 0)})"
-                )
+            counts = {}
+            for e in experience_buffer:
+                counts[e.get("select_class", "?")] = counts.get(e.get("select_class", "?"), 0) + 1
+            logger.info(
+                f"Selected {len(experience_buffer)}/{total_candidates} steps for training "
+                f"(cap={max_train_steps}; solve={counts.get('solve', 0)}, plan={counts.get('plan', 0)}, "
+                f"memory={counts.get('memory', 0)}, other={counts.get('other', 0)})"
+            )
 
             if experience_buffer:
                 exp_path = os.path.join(output_dir, f"{instance_id}_experience_buffer.json")
@@ -1400,8 +1452,8 @@ def main():
                         help="Also train on tasks where every rollout is wrong "
                              "(default: skip them; only the style-based rewards differ)")
     parser.add_argument("--max_train_steps", type=int, default=20,
-                        help="Cap on training steps per task, favouring memory-tool and "
-                             "final-answer steps (0 = train on all steps)")
+                        help="Cap on training steps per task: 60%% Stage 3 solve steps, 20%% plan "
+                             "steps, the rest memory steps that earned credit (0 = no cap)")
     parser.add_argument("--ssh_host", type=str, default=None)
     parser.add_argument("--ssh_port", type=int, default=22)
     parser.add_argument("--max_model_len", type=int, default=32768)
