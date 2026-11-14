@@ -2573,6 +2573,11 @@ class TestPlanValidation(unittest.TestCase):
         plan = dict(self.GOOD, tables=["ga.ga_sessions_*"], filters=[{"column": "event_params.key", "value": 1}])
         self.assertEqual(self._check(plan), (True, []))
 
+    def test_date_shards_need_no_join_and_pseudo_columns_exist(self):
+        plan = dict(self.GOOD, tables=["ga.ga_sessions_20170801", "ga.ga_sessions_20170802", "ga.ga_sessions_*"],
+                    filters=[{"column": "_TABLE_SUFFIX", "value": "20170801"}])
+        self.assertEqual(self._check(plan), (True, []))
+
     def test_several_tables_need_join_keys(self):
         plan = dict(self.GOOD, tables=["covid19_open_data", "ga_sessions_20170801"])
         self.assertIn("join_keys", " ".join(self._check(plan)[1]))

@@ -528,7 +528,7 @@ class Submit_plan(Action):
         return """
 ## Submit_plan Action
 * Signature: Submit_plan(plan={"tables": [...], "join_keys": [...], "filters": [...], "output_columns": [...], "grain": "..."})
-* Description: Submits your query plan for checking before you write the answer. `tables` are the tables you will read, `join_keys` say how they join ("a.col = b.col", empty for one table), `filters` are dicts with `column` and the exact `value` you saw in the data, `output_columns` are the columns of the answer, and `grain` says what one row of the answer is. The plan is checked against the database: tables and columns must exist and filter values must have appeared in a query result. If it is rejected you are told why and can submit again.
+* Description: Submits your query plan for checking before you write the answer. `tables` are the tables you will read, `join_keys` say how they join ("a.col = b.col", empty for one table), `filters` are dicts with `column` and the exact `value` you saw in the data, `output_columns` are the columns of the answer, and `grain` says what one row of the answer is. For a table split into dated shards, write it once with a wildcard ("dataset.events_*") instead of listing every shard. The plan is checked against the database: tables and columns must exist and filter values must have appeared in a query result. If it is rejected you are told why and can submit again.
 * Example: Submit_plan(plan={"tables": ["covid19_open_data.covid19_open_data"], "join_keys": [], "filters": [{"column": "country_name", "value": "United States of America"}], "output_columns": ["date", "growth_rate"], "grain": "one row per date"})
 """
 

@@ -17,6 +17,16 @@ from typing import Any, Dict, List, Tuple
 PLAN_FIELDS = ("tables", "join_keys", "filters", "output_columns", "grain")
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 _NUMBER_OR_DATE_RE = re.compile(r"^[\d\s.,:/\-+%]+$")
+# Columns every BigQuery table has without declaring them
+_PSEUDO_COLUMNS = {"_table_suffix", "_partitiontime", "_partitiondate", "_file_name"}
+_SHARD_SUFFIX_RE = re.compile(r"(_?\d{4,8}|_?\*)$")
+
+
+def _table_family(ref: str) -> str:
+    """Table name without a date / wildcard suffix: events_20201101 and events_* are one
+    family (shards of the same table are unioned, not joined)."""
+    name = str(ref).strip().strip("`").split(".")[-1].lower()
+    return _SHARD_SUFFIX_RE.sub("", name) or name
 
 
 def _segments(ref: str) -> List[str]:
@@ -37,7 +47,7 @@ def _table_known(ref: str, tables: set) -> bool:
 
 def _column_known(ref: str, columns: set) -> bool:
     # a.b.c is accepted when any part is a column (alias.column, column.nested_field)
-    return any(s in columns for s in _segments(ref))
+    return any(s in columns or s in _PSEUDO_COLUMNS for s in _segments(ref))
 
 
 def validate_plan(plan: Any, schema: Dict[str, List[str]], seen_text: str = "") -> Tuple[bool, List[str]]:
@@ -65,7 +75,7 @@ def validate_plan(plan: Any, schema: Dict[str, List[str]], seen_text: str = "") 
     if not isinstance(filters, list):
         problems.append("`filters` must be a list (empty if nothing is filtered).")
         filters = []
-    if len(tables) > 1 and not join_keys:
+    if len({_table_family(t) for t in tables}) > 1 and not join_keys:
         problems.append("Several tables are listed but `join_keys` is empty: say how they are joined.")
 
     known_tables = {t.lower() for t in schema.get("tables", [])}
