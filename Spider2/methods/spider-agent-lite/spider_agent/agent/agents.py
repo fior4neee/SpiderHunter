@@ -13,8 +13,10 @@ from spider_agent.agent.prompts import BIGQUERY_SYSTEM, LOCAL_SYSTEM, DBT_SYSTEM
 from spider_agent.agent.action import (
     Action, Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL, BIGQUERY_EXEC_SQL, SNOWFLAKE_EXEC_SQL,
     BQ_GET_TABLES, BQ_GET_TABLE_INFO, BQ_SAMPLE_ROWS,
-    Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context
+    Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context,
+    Submit_plan
 )
+from spider_agent.agent import result_check
 from spider_agent.agent.memory import MemoryStore, ContextManager
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 from spider_agent.agent.models import call_llm
@@ -28,6 +30,11 @@ MIN_OBS_CHARS = 2000
 # Stage 3 answer-file check: one reminder if the agent terminates without result.csv
 RESULT_REMINDER = "result.csv was not found in workspace folder, write your answer before terminating"
 RESULT_REMINDER_EXTRA_STEPS = 2
+
+# Stage 3 answer check: when the agent terminates, result.csv is checked by rules and the
+# agent gets up to MAX_RESULT_REVISIONS chances to fix what was found
+MAX_RESULT_REVISIONS = 2
+RESULT_REVISION_EXTRA_STEPS = 4
 
 MEMORY_ACTION_CLASSES = [
     Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context
@@ -79,6 +86,20 @@ class PromptAgent:
         # An action outside the list is not executed; the agent is told what it may use.
         self.allowed_action_classes = None
 
+        # Plan tool (set by the pipeline): Submit_plan is offered only when use_plan_tool
+        # is True. plan_validator(plan) -> (accepted, problems). While plan_ends_stage is
+        # True an accepted plan ends the current run() call.
+        self.use_plan_tool = False
+        self.plan_validator = None
+        self.plan_ends_stage = False
+        self.accepted_plan = None
+        self.plan_attempts = 0
+
+        # Rule-based check of result.csv on Terminate (set by the pipeline for Stage 3)
+        self.check_result_on_terminate = False
+        self.result_revisions = 0
+        self._flagged_result_hash = None
+
     def clear_trajectory(self):
         """Clear recorded trajectory data without touching history_messages or memory store.
         Used between stages so each stage's get_trajectory() returns only its own steps."""
@@ -121,7 +142,9 @@ class PromptAgent:
         else:
             base_actions = [Bash, CreateFile, EditFile, Terminate]
 
-        self._AVAILABLE_ACTION_CLASSES = base_actions + (MEMORY_ACTION_CLASSES if self.use_memory_tools else [])
+        self._AVAILABLE_ACTION_CLASSES = (base_actions
+                                          + (MEMORY_ACTION_CLASSES if self.use_memory_tools else [])
+                                          + ([Submit_plan] if getattr(self, "use_plan_tool", False) else []))
         action_space = "".join([action_cls.get_action_description() for action_cls in self._AVAILABLE_ACTION_CLASSES])
 
         if self.env.task_config['type'] == 'Bigquery':
@@ -202,6 +225,38 @@ class PromptAgent:
             obs = f"Unrecognized memory action: {action}"
         return obs, done
         
+    def execute_plan_action(self, action: Submit_plan) -> Tuple[str, bool]:
+        """Check a submitted plan. Returns (observation, done): done is True only when the
+        plan is accepted during the plan stage."""
+        self.plan_attempts = getattr(self, "plan_attempts", 0) + 1
+        if action.parse_error:
+            return f"Plan rejected: {action.parse_error}", False
+        validator = getattr(self, "plan_validator", None)
+        accepted, problems = validator(action.plan) if validator else (True, [])
+        if not accepted:
+            logger.info("Plan rejected (%d problem(s))", len(problems))
+            return ("Plan rejected:\n" + "\n".join(f"- {p}" for p in problems)
+                    + "\nFix these (run a query if you need to check something) and call Submit_plan again."), False
+        self.accepted_plan = action.plan
+        logger.info("Plan accepted: %s", action.plan)
+        return "Plan accepted. Write the SQL that follows it.", bool(getattr(self, "plan_ends_stage", False))
+
+    def _result_problems(self) -> List[str]:
+        """Problems found in result.csv by the rule-based check ([] if it cannot be checked)."""
+        mnt_dir = getattr(self.env, "mnt_dir", None)
+        if not isinstance(mnt_dir, str):
+            return []
+        path = os.path.join(mnt_dir, "result.csv")
+        if not os.path.exists(path):
+            return []
+        digest = result_check.file_hash(path)
+        if digest is not None and digest == getattr(self, "_flagged_result_hash", None):
+            return []          # same file as last time: the agent stands by it
+        problems = result_check.check_result_file(path, getattr(self, "accepted_plan", None),
+                                                  getattr(self, "instruction", ""))
+        self._flagged_result_hash = digest if problems else None
+        return problems
+
     def predict(self, obs: Any = None) -> Tuple[str, Optional[Action]]:
         """
         Predict the next action(s) based on the current observation.
@@ -401,6 +456,25 @@ class PromptAgent:
                                 "(%d extra step(s) allowed)", step_limit - step_idx - 1)
                     step_idx += 1
                     continue
+                if (isinstance(action, Terminate)
+                        and getattr(self, "check_result_on_terminate", False)
+                        and getattr(self, "result_revisions", 0) < MAX_RESULT_REVISIONS):
+                    problems = self._result_problems()
+                    if problems:
+                        # Terminate with a suspicious answer file: say what was found and
+                        # let the agent revise. As with the missing-file reminder, steps
+                        # from here on are not counted towards the Stage 3 step penalty.
+                        self.result_revisions = getattr(self, "result_revisions", 0) + 1
+                        if getattr(self, "result_reminder_step", None) is None:
+                            self.result_reminder_step = len(self.observations)
+                        step_limit = max(step_limit, step_idx + 1 + RESULT_REVISION_EXTRA_STEPS)
+                        obs = result_check.format_problems(problems)
+                        last_action = None
+                        repeat_action = False
+                        logger.info("Terminate with %d result.csv problem(s): revision %d/%d",
+                                    len(problems), self.result_revisions, MAX_RESULT_REVISIONS)
+                        step_idx += 1
+                        continue
                 allowed = getattr(self, "allowed_action_classes", None)
                 if allowed is not None and not isinstance(action, tuple(allowed)):
                     names = ", ".join(cls.__name__ for cls in allowed)
@@ -416,7 +490,9 @@ class PromptAgent:
                         obs = "The action is the same as the last one, you MUST provide a DIFFERENT action."
                         repeat_action = True
                 else:
-                    if isinstance(action, memory_action_types):
+                    if isinstance(action, Submit_plan):
+                        obs, done = self.execute_plan_action(action)
+                    elif isinstance(action, memory_action_types):
                         obs, done = self.execute_memory_action(action)
                     else:
                         obs, done = self.env.step(action)

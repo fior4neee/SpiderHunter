@@ -191,7 +191,62 @@ def _added_memory_text(action: str, result_obs: str, store: Dict[Any, Dict[str, 
     return None
 
 
-def step_relevance(trajectory: Dict[str, Any], gold_sql: str) -> Tuple[float, Dict[str, Any]]:
+_SQL_ACTION_RES = (
+    re.compile(r'^BIGQUERY_EXEC_SQL\(sql_query="(?P<sql>.*)", is_save=(?P<save>True|False)(?:, save_path="(?P<path>[^"]*)")?\)\s*$', re.S),
+    re.compile(r'^SNOWFLAKE_EXEC_SQL\(sql_query="(?P<sql>.*)", is_save=(?P<save>True|False)(?:, save_path="(?P<path>[^"]*)")?\)\s*$', re.S),
+    re.compile(r'^LOCAL_DB_SQL\(file_path="[^"]*", command="(?P<sql>.*)", output="(?P<path>[^"]*)"\)\s*$', re.S),
+)
+
+
+def final_sql(trajectory: Dict[str, Any]) -> str:
+    """The SQL that produced the rollout's answer: the last Stage 3 SQL action that
+    saved to result.csv, else the last Stage 3 SQL action. "" if the answer was not
+    written by a SQL action (e.g. by a script)."""
+    last_any, last_saved = "", ""
+    for step in trajectory.get("tau_3", {}).get("trajectory", []) or []:
+        action = str(step.get("action", ""))
+        for rx in _SQL_ACTION_RES:
+            m = rx.match(action)
+            if m:
+                last_any = m.group("sql")
+                if "result.csv" in (m.group("path") or ""):
+                    last_saved = m.group("sql")
+                break
+    return last_saved or last_any
+
+
+def reference_sql_from_group(trajectories: List[Dict[str, Any]],
+                             eval_results: List[Dict[str, Any]]) -> str:
+    """Stand-in for a missing gold SQL: the answer SQL of every rollout in the group
+    whose result.csv matched the gold answer, joined into one string."""
+    sqls = []
+    for traj, ev in zip(trajectories, eval_results):
+        if ev.get("success") or float(ev.get("exec_acc", 0.0) or 0.0) >= 1.0:
+            sql = final_sql(traj)
+            if sql and sql not in sqls:
+                sqls.append(sql)
+    return "\n;\n".join(sqls)
+
+
+def _extra_column_discount(text: str, gold_terms: List[str], schema_columns: Optional[List[str]],
+                           allowance: int) -> Tuple[float, int]:
+    """Discount for a memory that lists many columns the answer does not use.
+    Returns (factor in (0, 1], number of extra columns). Up to ``allowance`` extra
+    columns are free; beyond that the factor is (gold + allowance) / mentioned."""
+    if not schema_columns:
+        return 1.0, 0
+    words = {w.lower() for w in re.findall(r"[A-Za-z_]\w*", text)}
+    mentioned = words & {c.lower() for c in schema_columns}
+    gold = mentioned & {t.lower() for t in gold_terms}
+    extra = len(mentioned) - len(gold)
+    if extra <= allowance:
+        return 1.0, extra
+    return (len(gold) + allowance) / len(mentioned), extra
+
+
+def step_relevance(trajectory: Dict[str, Any], gold_sql: str,
+                   schema_columns: Optional[List[str]] = None,
+                   extra_column_allowance: int = 5) -> Tuple[float, Dict[str, Any]]:
     """R_relevance from the rollout's Add_memory and Retrieve_memory steps.
 
     Steps are walked in order. Each one is credited with the gold-SQL terms (tables,
@@ -202,9 +257,14 @@ def step_relevance(trajectory: Dict[str, Any], gold_sql: str) -> Tuple[float, Di
                        memories deleted later score 0)
       Retrieve_memory  terms named in the memories it returned
 
-    The step scores sum to the share of gold terms the rollout covered, so the total
-    is in [0, 1] and repeating known content earns nothing. Update_memory and
-    Delete_memory are not scored.
+    Without a discount the step scores sum to the share of gold terms the rollout
+    covered, so the total is in [0, 1] and repeating known content earns nothing.
+    Update_memory and Delete_memory are not scored.
+
+    Extra columns cost something: when ``schema_columns`` is given, an Add_memory step
+    whose memory names more than ``extra_column_allowance`` schema columns that the
+    gold SQL does not use has its score multiplied by (gold + allowance) / mentioned.
+    This only touches the memory score, never R_task.
 
     Returns (score, info); info["steps"] lists every Add / Retrieve step with its
     stage, step index, new terms and score.
@@ -234,12 +294,18 @@ def step_relevance(trajectory: Dict[str, Any], gold_sql: str) -> Tuple[float, Di
                 continue
             new_terms = [t for t in _matched_terms(all_terms, text or "") if t not in covered]
             covered.extend(new_terms)
-            score = len(new_terms) / n
+            factor, extra = 1.0, 0
+            if kind == "Add_memory" and text:
+                factor, extra = _extra_column_discount(text, all_terms, schema_columns,
+                                                       extra_column_allowance)
+            score = factor * len(new_terms) / n
             info["steps"].append({"stage": stage, "step_idx": i, "action": kind,
-                                  "new_terms": new_terms, "score": score})
+                                  "new_terms": new_terms, "score": score,
+                                  "extra_columns": extra, "discount": factor})
             info["add_score" if kind == "Add_memory" else "retrieve_score"] += score
     info["matched"] = covered
-    return len(covered) / n, info
+    info["coverage"] = len(covered) / n
+    return min(1.0, info["add_score"] + info["retrieve_score"]), info
 
 
 # ---------------------------------------------------------------------------

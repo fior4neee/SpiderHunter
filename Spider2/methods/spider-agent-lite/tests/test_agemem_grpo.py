@@ -2429,8 +2429,45 @@ class TestPipelineWithoutStage2(unittest.TestCase):
         self.assertNotIn("What is X?", text)
         self.assertIn("STAGE 1: ACTIVE LTM CONSTRUCTION", text)
 
-    def test_unified_run_skips_stage_2_and_keeps_the_context(self):
+    def test_plan_stage_runs_between_stage_1_and_3(self):
         pipeline, agent = self._pipeline()
+        agent.accepted_plan = None
+        labels = []
+        pipeline.on_progress = lambda stage, step, total: labels.append(stage)
+        agent.run.side_effect = lambda on_step=None: (on_step(0, 1), (False, ""))[1]
+        out = pipeline.run_unified_pipeline(self.TASK)
+        self.assertEqual(labels, ["LTM", "PLAN", "IRMC"])
+        agent.reset_stm.assert_not_called()
+        self.assertTrue(agent.use_plan_tool)
+        self.assertIsNone(out["plan"])
+        texts = [m["content"][0]["text"] for m in agent.history_messages[1:]]
+        self.assertIn("STAGE 2 (Plan)", texts[0])
+        self.assertIn("No plan was accepted", texts[1])
+
+    def test_accepted_plan_is_shown_in_stage_3_and_saved(self):
+        pipeline, agent = self._pipeline()
+        plan = {"tables": ["t"], "join_keys": [], "filters": [], "output_columns": ["a"], "grain": "one row"}
+        agent.accepted_plan = None
+        calls = []
+        def run(on_step=None):
+            calls.append(1)
+            if len(calls) == 2:
+                agent.accepted_plan = plan
+            return (False, "")
+        agent.run.side_effect = run
+        out = pipeline.run_unified_pipeline(self.TASK)
+        self.assertEqual(out["plan"], plan)
+        s3 = agent.history_messages[-1]["content"][0]["text"]
+        self.assertIn("Your accepted plan:", s3)
+        self.assertIn("- output_columns: ['a']", s3)
+
+    def test_legacy_pipeline_has_no_plan_or_result_check(self):
+        pipeline, _ = self._pipeline(use_stage2=True)
+        self.assertFalse(pipeline.use_plan)
+        self.assertFalse(pipeline.check_result)
+
+    def test_unified_run_skips_stage_2_and_keeps_the_context(self):
+        pipeline, agent = self._pipeline(use_plan=False)
         pipeline.run_stage_2 = MagicMock(side_effect=AssertionError("Stage 2 must not run"))
         out = pipeline.run_unified_pipeline(self.TASK)
         agent.reset_stm.assert_not_called()
@@ -2448,6 +2485,306 @@ class TestPipelineWithoutStage2(unittest.TestCase):
         pipeline.run_unified_pipeline(self.TASK, distractors=[])
         agent.reset_stm.assert_called_once()
         self.assertEqual(agent.run.call_count, 3)
+
+
+class TestTaskSchema(unittest.TestCase):
+    def test_reads_ddl_csv_and_sqlite(self):
+        import sqlite3
+        from spider_agent.training.schema import load_task_schema
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "ds"))
+        with open(os.path.join(d, "ds", "DDL.csv"), "w") as fh:
+            fh.write('table_name,ddl\nevents,"CREATE TABLE `p.ds.events`\n(\n  event_date STRING,\n  mo STRING,\n'
+                     '  event_params ARRAY<STRUCT<key STRING, int_value INT64>>\n)"\n')
+        con = sqlite3.connect(os.path.join(d, "x.sqlite"))
+        con.execute("CREATE TABLE Users (user_id INTEGER, Name TEXT)")
+        con.commit(); con.close()
+        s = load_task_schema(d)
+        self.assertEqual(s["tables"], ["events", "users"])
+        for c in ["event_date", "mo", "event_params", "key", "int_value", "user_id", "name"]:
+            self.assertIn(c, s["columns"])
+
+    def test_missing_folder_is_an_empty_schema(self):
+        from spider_agent.training.schema import load_task_schema
+        self.assertEqual(load_task_schema("/no/such/dir"), {"tables": [], "columns": []})
+
+
+class TestPlanValidation(unittest.TestCase):
+    SCHEMA = {"tables": ["covid19_open_data", "ga_sessions_20170801"],
+              "columns": ["date", "country_name", "cumulative_confirmed", "event_params"]}
+    GOOD = {"tables": ["bigquery-public-data.covid19_open_data.covid19_open_data"], "join_keys": [],
+            "filters": [{"column": "country_name", "value": "United States of America"}],
+            "output_columns": ["date", "growth_rate"], "grain": "one row per date"}
+
+    def _check(self, plan, seen="... United States of America ...", schema=None):
+        from spider_agent.training.plan import validate_plan
+        return validate_plan(plan, self.SCHEMA if schema is None else schema, seen)
+
+    def test_good_plan_is_accepted(self):
+        self.assertEqual(self._check(self.GOOD), (True, []))
+
+    def test_missing_parts_are_reported(self):
+        ok, problems = self._check({"tables": []})
+        self.assertFalse(ok)
+        text = " ".join(problems)
+        for needle in ["`tables`", "`output_columns`", "`grain`"]:
+            self.assertIn(needle, text)
+
+    def test_unknown_table_and_columns_are_rejected(self):
+        plan = dict(self.GOOD, tables=["nope.cases", "covid19_open_data"],
+                    join_keys=["a.location = b.date"],
+                    filters=[{"column": "nation", "value": 5}])
+        ok, problems = self._check(plan)
+        text = " ".join(problems)
+        self.assertFalse(ok)
+        self.assertIn("Table `nope.cases`", text)
+        self.assertIn("Join key `a.location`", text)
+        self.assertNotIn("b.date", text)
+        self.assertIn("Filter column `nation`", text)
+
+    def test_filter_value_must_have_been_seen(self):
+        ok, problems = self._check(self.GOOD, seen="country_name: USA")
+        self.assertFalse(ok)
+        self.assertIn("'United States of America'", problems[0])
+        # numbers and dates are not checked against the data
+        plan = dict(self.GOOD, filters=[{"column": "date", "value": "2020-03-01"}])
+        self.assertTrue(self._check(plan, seen="")[0])
+
+    def test_wildcard_table_and_nested_field_are_accepted(self):
+        plan = dict(self.GOOD, tables=["ga.ga_sessions_*"], filters=[{"column": "event_params.key", "value": 1}])
+        self.assertEqual(self._check(plan), (True, []))
+
+    def test_several_tables_need_join_keys(self):
+        plan = dict(self.GOOD, tables=["covid19_open_data", "ga_sessions_20170801"])
+        self.assertIn("join_keys", " ".join(self._check(plan)[1]))
+
+    def test_unknown_schema_skips_existence_checks(self):
+        plan = dict(self.GOOD, tables=["whatever"], filters=[])
+        self.assertTrue(self._check(plan, schema={"tables": [], "columns": []})[0])
+
+
+class TestSubmitPlanAction(unittest.TestCase):
+    def test_parse_and_repr_round_trip(self):
+        from spider_agent.agent.action import Submit_plan
+        text = ('Submit_plan(plan={"tables": ["a.b"], "join_keys": [], "filters": [{"column": "c", "value": "x (y)"}], '
+                '"output_columns": ["c"], "grain": "one row per c"})')
+        a = Submit_plan.parse_action_from_text(text)
+        self.assertEqual(a.plan["filters"][0]["value"], "x (y)")
+        self.assertEqual(Submit_plan.parse_action_from_text(repr(a)).plan, a.plan)
+        self.assertIsNone(Submit_plan.parse_action_from_text("Terminate(output='x')"))
+
+    def test_unreadable_plan_is_reported_not_dropped(self):
+        from spider_agent.agent.action import Submit_plan
+        a = Submit_plan.parse_action_from_text("Submit_plan(plan={tables: oops})")
+        self.assertTrue(a.parse_error)
+
+    def _agent(self):
+        from spider_agent.agent import agents
+        a = agents.PromptAgent.__new__(agents.PromptAgent)
+        a.plan_attempts, a.accepted_plan, a.plan_ends_stage = 0, None, False
+        a.plan_validator = lambda plan: (bool(plan.get("tables")), ["`tables` must list at least one table."])
+        return a
+
+    def test_agent_rejects_then_accepts(self):
+        from spider_agent.agent.action import Submit_plan
+        a = self._agent()
+        obs, done = a.execute_plan_action(Submit_plan(plan={"tables": []}))
+        self.assertIn("Plan rejected", obs)
+        self.assertIn("`tables`", obs)
+        self.assertFalse(done)
+        self.assertIsNone(a.accepted_plan)
+        obs, done = a.execute_plan_action(Submit_plan(plan={"tables": ["t"]}))
+        self.assertIn("Plan accepted", obs)
+        self.assertFalse(done)                         # outside the plan stage it does not end the run
+        self.assertEqual((a.accepted_plan, a.plan_attempts), ({"tables": ["t"]}, 2))
+
+    def test_accepted_plan_ends_the_plan_stage(self):
+        from spider_agent.agent.action import Submit_plan
+        a = self._agent()
+        a.plan_ends_stage = True
+        self.assertTrue(a.execute_plan_action(Submit_plan(plan={"tables": ["t"]}))[1])
+
+    def test_plan_tool_is_offered_only_when_enabled(self):
+        from spider_agent.agent import agents
+        from spider_agent.agent.action import Submit_plan
+        for enabled in (False, True):
+            a = agents.PromptAgent.__new__(agents.PromptAgent)
+            a.use_memory_tools, a.use_plan_tool, a.max_steps, a.work_dir = True, enabled, 5, "/workspace"
+            a.use_plan = False                      # the unrelated reference-plan prompt option
+            env = MagicMock()
+            env.task_config = {"question": "q", "type": "Local"}
+            env.work_dir = "/workspace"
+            a.set_env_and_task(env)
+            self.assertEqual(Submit_plan in a._AVAILABLE_ACTION_CLASSES, enabled)
+            self.assertEqual("Submit_plan" in a.system_message, enabled)
+
+
+class TestResultCheck(unittest.TestCase):
+    def _csv(self, text):
+        path = os.path.join(tempfile.mkdtemp(), "result.csv")
+        open(path, "w").write(text)
+        return path
+
+    def _problems(self, text, plan=None, question=""):
+        from spider_agent.agent.result_check import check_result_file
+        return check_result_file(self._csv(text), plan, question)
+
+    def test_clean_file_has_no_problems(self):
+        self.assertEqual(self._problems("a,b\n1,2\n3,4\n", {"output_columns": ["a", "b"]}, "top 5 users"), [])
+
+    def test_empty_and_header_only(self):
+        self.assertIn("empty", self._problems("")[0])
+        self.assertIn("no rows", self._problems("a,b\n")[0])
+
+    def test_null_column_duplicates_missing_columns_and_top_n(self):
+        text = " ".join(self._problems("a,b\n1,\n1,\n2,\n", {"output_columns": ["a", "b", "c"]},
+                                       "Which are the top 2 users?"))
+        for needle in ["entirely empty: b", "1 row(s) are exact duplicates",
+                       "plan lists 3 output columns", "top 2 but result.csv has 3 rows"]:
+            self.assertIn(needle, text)
+
+
+class TestTerminateResultCheck(unittest.TestCase):
+    """Terminate with a suspicious result.csv gets up to two revisions; an unchanged file is accepted."""
+
+    def _run(self, script, files, check=True):
+        from spider_agent.agent import agents
+        from spider_agent.agent.action import Terminate
+        a = agents.PromptAgent.__new__(agents.PromptAgent)
+        a.max_steps = 3
+        a.observations, a.actions, a.thoughts, a.responses, a.logprobs, a.training_steps = [], [], [], [], [], []
+        a.require_result_file, a.result_reminder_step = True, None
+        a.check_result_on_terminate, a.result_revisions, a._flagged_result_hash = check, 0, None
+        a.accepted_plan, a.instruction = None, "q"
+        mnt = tempfile.mkdtemp()
+        env = MagicMock()
+        env.mnt_dir = mnt
+        files = list(files)
+        seen = []
+
+        def step(action):
+            if isinstance(action, Terminate):
+                return "Terminate", True
+            open(os.path.join(mnt, "result.csv"), "w").write(files.pop(0))
+            return "ok", False
+        env.step.side_effect = step
+        a.env = env
+        queue = list(script)
+
+        def predict(obs):
+            seen.append(obs)
+            a.observations.append(obs)
+            item = queue.pop(0)
+            return "", (Terminate(output="result.csv") if item == "T" else f"write-{len(seen)}")
+        a.predict = predict
+        done, _ = a.run()
+        return a, done, seen
+
+    def test_problem_is_reported_and_fix_is_accepted(self):
+        a, done, seen = self._run(["W", "T", "W", "T"], ["a\n", "a\n1\n"])
+        self.assertTrue(done)
+        self.assertIn("A check of result.csv found", seen[2])
+        self.assertIn("no rows", seen[2])
+        self.assertEqual(a.result_revisions, 1)
+        self.assertEqual(a.result_reminder_step, 2)          # later steps are not penalised
+
+    def test_unchanged_file_is_accepted_on_the_second_terminate(self):
+        a, done, seen = self._run(["W", "T", "T"], ["a\n"])
+        self.assertTrue(done)
+        self.assertEqual(a.result_revisions, 1)
+
+    def test_at_most_two_revisions(self):
+        a, done, seen = self._run(["W", "T", "W", "T", "W", "T"], ["a\n", "a,b\n", "a,b,c\n"])
+        self.assertTrue(done)
+        self.assertEqual(a.result_revisions, 2)
+
+    def test_clean_file_and_disabled_check_terminate_at_once(self):
+        for files, check in ((["a\n1\n"], True), (["a\n"], False)):
+            a, done, seen = self._run(["W", "T"], files, check=check)
+            self.assertTrue(done)
+            self.assertEqual(a.result_revisions, 0)
+
+
+class TestReferenceSqlAndDiscount(unittest.TestCase):
+    @staticmethod
+    def _mem(mid, content):
+        return {"memory_id": mid, "content": content, "metadata": {}, "timestamp": 0}
+
+    def _traj(self, sql_action, mem_text, gold=None):
+        added = "Memory Added: {'status': 'success', 'memory_id': 'mem_1', 'message': 'ok'}"
+        return {"question": "q", "final_done": True, "gold_sql": gold, "initial_memory_store": [],
+                "tau_1": {"trajectory": [
+                    {"observation": "start", "response": "r", "action": f'Add_memory(content="{mem_text}")'},
+                    {"observation": added, "response": "r", "action": "Terminate(output='s1')"}],
+                    "memory_store": [self._mem("mem_1", mem_text)]},
+                "tau_2": {"trajectory": []},
+                "tau_3": {"trajectory": [{"observation": "o", "response": "r", "action": sql_action}],
+                          "memory_store": [self._mem("mem_1", mem_text)]}}
+
+    BQ = ('BIGQUERY_EXEC_SQL(sql_query="SELECT order_id, SUM(amount) AS total FROM `p.d.orders` GROUP BY order_id", '
+          'is_save=True, save_path="/workspace/result.csv")')
+
+    def test_final_sql_prefers_the_query_saved_to_result_csv(self):
+        from spider_agent.training import memory_reward as mr
+        t = self._traj(self.BQ, "x")
+        t["tau_3"]["trajectory"].append({"observation": "o", "response": "r",
+                                         "action": 'BIGQUERY_EXEC_SQL(sql_query="SELECT 1", is_save=False)'})
+        self.assertIn("FROM `p.d.orders`", mr.final_sql(t))
+        local = self._traj('LOCAL_DB_SQL(file_path="db.sqlite", command="SELECT a FROM t", output="result.csv")', "x")
+        self.assertEqual(mr.final_sql(local), "SELECT a FROM t")
+        self.assertEqual(mr.final_sql(self._traj("Bash(code=\"python solve.py\")", "x")), "")
+
+    def test_passing_rollouts_stand_in_for_a_missing_gold_sql(self):
+        good = self._traj(self.BQ, "orders has order_id and amount")
+        bad = self._traj('BIGQUERY_EXEC_SQL(sql_query="SELECT nope FROM `p.d.wrong`", is_save=True, '
+                         'save_path="/workspace/result.csv")', "customers has city")
+        engine = StepwiseGRPO()
+        engine.compute_group_advantages([good, bad], [{"success": True, "exec_acc": 1.0},
+                                                      {"success": False, "exec_acc": 0.0}])
+        self.assertIn("FROM `p.d.orders`", good["reference_sql"])
+        self.assertNotIn("wrong", bad["reference_sql"])
+        mem_good, mem_bad = (b["memory"] for b in engine.last_breakdowns)
+        self.assertEqual(mem_good["relevance_source"], "passing_rollouts")
+        self.assertEqual(mem_good["r_relevance"], 1.0)        # orders, order_id, amount
+        self.assertEqual(mem_bad["r_relevance"], 0.0)
+
+    def test_no_gold_sql_and_no_passing_rollout_is_neutral_not_zero(self):
+        a, b = self._traj(self.BQ, "orders has order_id"), self._traj(self.BQ, "nothing useful")
+        engine = StepwiseGRPO()
+        engine.compute_group_advantages([a, b], [{"success": False, "exec_acc": 0.0}] * 2)
+        for bd in engine.last_breakdowns:
+            self.assertEqual(bd["memory"]["r_relevance"], 0.5)
+            self.assertIsNone(bd["memory"]["relevance_source"])
+
+    def test_gold_sql_wins_over_passing_rollouts(self):
+        t = self._traj(self.BQ, "orders has order_id", gold="SELECT order_id FROM orders")
+        engine = StepwiseGRPO()
+        engine.compute_group_advantages([t, copy.deepcopy(t)], [{"success": True, "exec_acc": 1.0}] * 2)
+        self.assertNotIn("reference_sql", t)
+        self.assertEqual(engine.last_breakdowns[0]["memory"]["relevance_source"], "gold_sql")
+
+    def test_extra_columns_discount_the_memory_score_only(self):
+        from spider_agent.training import memory_reward as mr
+        gold = "SELECT order_id FROM orders"
+        schema = ["order_id"] + [f"col{i}" for i in range(20)]
+        lean = self._traj(self.BQ, "orders has order_id", gold=gold)
+        dump = self._traj(self.BQ, "orders has order_id " + " ".join(schema[1:]), gold=gold)
+        s_lean, i_lean = mr.step_relevance(lean, gold, schema_columns=schema)
+        s_dump, i_dump = mr.step_relevance(dump, gold, schema_columns=schema)
+        self.assertEqual(s_lean, 1.0)
+        self.assertAlmostEqual(s_dump, (1 + 5) / 21)           # (gold + allowance) / mentioned
+        self.assertEqual(i_dump["coverage"], 1.0)              # what was covered is still reported
+        self.assertEqual(i_dump["steps"][0]["extra_columns"], 20)
+        # a few extra columns are free, and without a schema nothing is discounted
+        few = self._traj(self.BQ, "orders has order_id col1 col2 col3", gold=gold)
+        self.assertEqual(mr.step_relevance(few, gold, schema_columns=schema)[0], 1.0)
+        self.assertEqual(mr.step_relevance(dump, gold)[0], 1.0)
+        # R_task is untouched by the discount
+        rc = CompositeRewardCalculator()
+        dump["schema_columns"] = schema
+        _, bd = rc.calculate_reward(dump, {"success": True, "exec_acc": 1.0})
+        self.assertEqual(bd["r_task"], 1.0)
+        self.assertAlmostEqual(bd["memory"]["r_relevance"], 6 / 21)
 
 
 if __name__ == "__main__":

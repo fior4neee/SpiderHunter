@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from spider_agent.agent.agents import AgeMemAgent
 from spider_agent.training.pipeline import AgeMemPipeline
+from spider_agent.training.schema import load_task_schema
 from spider_agent.training.distractor_gen import DistractorGenerator
 from spider_agent.training.grpo import StepwiseGRPO, CompositeRewardCalculator
 from spider_agent.training.grpo_trainer import GRPOTrainingClient
@@ -781,6 +782,9 @@ def _run_single_rollout(
     progress_callback=None,
     temperature: float = 0.9,
     use_stage2: bool = False,
+    use_plan: bool = True,
+    plan_steps: int = 8,
+    check_result: bool = True,
 ) -> Dict[str, Any]:
     """Run one complete AgeMem rollout (Stage 2 only with use_stage2). Thread-safe."""
     logger.info(f"--- Rollout {k+1}/{num_rollouts_K} for Task {instance_id} ---")
@@ -839,6 +843,9 @@ def _run_single_rollout(
         max_stage3_steps=s3_steps,
         on_progress=_on_progress,
         use_stage2=use_stage2,
+        use_plan=use_plan,
+        max_plan_steps=plan_steps,
+        check_result=check_result,
     )
 
     try:
@@ -856,6 +863,9 @@ def _run_single_rollout(
                 unified_trajectory["gold_sql"] = f.read()
         else:
             unified_trajectory["gold_sql"] = None
+        # Column names of the task's database, for the extra-column discount on memories
+        unified_trajectory["schema_columns"] = load_task_schema(
+            os.path.join(source_data_dir, instance_id)).get("columns", [])
     finally:
         # Always remove the rollout's container, even if the agent raised
         env.close()
@@ -896,6 +906,9 @@ def run_grpo_training_loop(
     initial_memory_store: Optional[str] = None,
     gold_dir: Optional[str] = None,
     use_stage2: bool = False,
+    use_plan: bool = True,
+    plan_steps: int = 8,
+    check_result: bool = True,
     beta: float = 0.1,
     train: bool = False,
     learning_rate: float = 1e-5,
@@ -919,7 +932,8 @@ def run_grpo_training_loop(
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
     s3_steps = max_stage3_steps if max_stage3_steps is not None else 30
 
-    logger.info(f"Stage step budgets: S1={s1_steps}, S2={s2_steps if use_stage2 else 'off'}, S3={s3_steps}")
+    s2_label = s2_steps if use_stage2 else (f"plan {plan_steps}" if use_plan else "off")
+    logger.info(f"Stage step budgets: S1={s1_steps}, S2={s2_label}, S3={s3_steps}")
     logger.info(f"Rollouts per task: K={num_rollouts_K}, temperature={temperature}")
     logger.info(f"Training output directory: {output_dir}")
     if initial_memory_store:
@@ -1046,7 +1060,7 @@ def run_grpo_training_loop(
                     s1_steps, s2_steps, s3_steps,
                     initial_memory_store, memory_store_file, gold_dir,
                     task_distractors, _progress_callback, temperature,
-                    use_stage2,
+                    use_stage2, use_plan, plan_steps, check_result,
                 ): k
                 for k in range(num_rollouts_K)
             }
@@ -1347,6 +1361,12 @@ def main():
                         help="Run the legacy three-stage rollout: question hidden in Stage 1, "
                              "context reset, then the Stage 2 distractor exercise. Off by default: "
                              "Stage 1 sees the question and Stage 3 continues in its context.")
+    parser.add_argument("--no_plan", action="store_true", default=False,
+                        help="Skip the plan stage (Submit_plan before Stage 3).")
+    parser.add_argument("--max_plan_steps", type=int, default=8,
+                        help="Step budget of the plan stage.")
+    parser.add_argument("--no_result_check", action="store_true", default=False,
+                        help="Do not check result.csv by rules when the agent terminates.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--initial_memory_store", type=str, default=None)
     parser.add_argument("--gold_dir", type=str, default="../../spider2-lite/evaluation_suite/gold")
@@ -1554,6 +1574,9 @@ def main():
         max_stage2_steps=args.max_stage2_steps,
         max_stage3_steps=args.max_stage3_steps,
         use_stage2=args.stage2,
+        use_plan=not args.no_plan,
+        plan_steps=args.max_plan_steps,
+        check_result=not args.no_result_check,
         resume=args.resume,
         initial_memory_store=args.initial_memory_store,
         gold_dir=os.path.abspath(args.gold_dir),

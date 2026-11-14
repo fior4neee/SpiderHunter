@@ -6,6 +6,8 @@ from spider_agent.agent.agents import AgeMemAgent
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 from spider_agent.training.distractor_gen import DistractorGenerator
 from spider_agent.agent.action import Add_memory, Filter_context, Summary_context, Retrieve_memory, Terminate
+from spider_agent.training.plan import validate_plan, format_plan
+from spider_agent.training.schema import load_task_schema
 
 logger = logging.getLogger("spider_agent.pipeline")
 
@@ -74,17 +76,24 @@ RULES:
 
 class AgeMemPipeline:
     """
-    Training pipeline orchestrating AgeMem policy rollouts.
+    Training pipeline orchestrating AgeMem V2 policy rollouts.
 
-    Default (use_stage2=False), two stages with the question visible throughout:
+    Default (use_stage2=False), with the question visible throughout:
 
     Stage 1: Question-aware exploration (tau_1)
       - The agent sees the task question, explores the database for it and stores
         verified, database-specific facts in M_t.
+    Stage 2: Plan (tau_2, only with use_plan=True, the default)
+      - Same context. The agent may keep exploring, and must call Submit_plan with
+        tables, join keys, filters, output columns and grain. The plan is checked
+        against the task's schema and the data the agent has seen; the stage ends
+        when a plan is accepted or the step budget runs out. A result.csv written
+        before Stage 3 is deleted.
     Stage 3: Task execution (tau_3)
       - Continues in the same context (no STM reset), retrieves from M_t and writes
         the answer. Summary_context / Filter_context are available if the context
-        grows long. tau_2 is empty.
+        grows long. With check_result=True, result.csv is checked by rules when the
+        agent terminates and it can revise up to twice.
 
     Legacy (use_stage2=True), the original three stages:
 
@@ -115,6 +124,9 @@ class AgeMemPipeline:
         max_stage3_steps: int = 15,
         on_progress=None,
         use_stage2: bool = False,
+        use_plan: bool = True,
+        max_plan_steps: int = 8,
+        check_result: bool = True,
     ):
         self.agent = agent
         self.env = env
@@ -124,6 +136,10 @@ class AgeMemPipeline:
         self.max_stage3_steps = max_stage3_steps
         self.on_progress = on_progress
         self.use_stage2 = use_stage2
+        # The plan stage and the answer check belong to the question-aware pipeline
+        self.use_plan = use_plan and not use_stage2
+        self.max_plan_steps = max_plan_steps
+        self.check_result = check_result and not use_stage2
         self._base_system_text = None
 
     def run_stage_1(self, task_config: Dict[str, Any], preserve_initial_memory: bool = False) -> Dict[str, Any]:
@@ -151,6 +167,9 @@ class AgeMemPipeline:
 
         if self.env is not None:
             self.agent.max_steps = self.max_stage1_steps
+            self.agent.use_plan_tool = bool(getattr(self, "use_plan", False))
+            self.agent.accepted_plan = None
+            self.agent.plan_attempts = 0
             self.agent.set_env_and_task(self.env)
 
             # Save the clean system message (with real task question, no addendum)
@@ -245,6 +264,58 @@ class AgeMemPipeline:
         logger.info(f"Stage 2 Complete. Active messages in C_t: {len(self.agent.history_messages)}")
         return tau_2
 
+    def run_plan_stage(self, task_config: Dict[str, Any], seen_text: str = "") -> Dict[str, Any]:
+        """
+        Stage 2 of the question-aware pipeline: plan before solving (tau^(2)).
+
+        Runs in Stage 1's context. Every action is available, so the agent can run more
+        queries, but the stage only ends early when Submit_plan is accepted. `seen_text`
+        is what the agent observed in Stage 1; filter values in the plan must appear in
+        it or in this stage's observations.
+        """
+        logger.info("=== STARTING STAGE 2: Plan (tau_2) ===")
+        self.agent.clear_trajectory()
+        if self._base_system_text and self.agent.history_messages:
+            self.agent.history_messages[0]["content"][0]["text"] = self._base_system_text
+
+        mnt_dir = getattr(self.env, "mnt_dir", None)
+        schema = load_task_schema(mnt_dir) if isinstance(mnt_dir, str) else {"tables": [], "columns": []}
+
+        def _validate(plan):
+            seen = seen_text + "\n" + "\n".join(str(o) for o in getattr(self.agent, "observations", []) or [])
+            return validate_plan(plan, schema, seen)
+        self.agent.plan_validator = _validate
+
+        user_query = task_config.get("question", "")
+        plan_instruction = (
+            f"STAGE 2 (Plan): Before writing the answer for: {user_query}\n"
+            f"Call `Submit_plan` with the tables you will read, how they join, the filters with the "
+            f"exact values you saw in the data, the output columns and what one row of the answer is. "
+            f"The plan is checked against the database; if it is rejected you are told why. "
+            f"You may run more queries first if you need to confirm a column or a value. "
+            f"Do NOT write result.csv in this stage: it would be deleted."
+        )
+        self.agent.history_messages.append({
+            "role": "user",
+            "content": [{"type": "text", "text": f"Observation: {plan_instruction}"}]
+        })
+
+        if self.env is not None:
+            self.agent.max_steps = self.max_plan_steps
+            def _plan_step(step, total):
+                if self.on_progress:
+                    self.on_progress("PLAN", step, total)
+            self.agent.plan_ends_stage = True
+            try:
+                self.agent.run(on_step=_plan_step)
+            finally:
+                self.agent.plan_ends_stage = False
+
+        tau_2 = self.agent.get_trajectory()
+        logger.info(f"Stage 2 (Plan) Complete. Plan accepted: "
+                    f"{isinstance(getattr(self.agent, 'accepted_plan', None), dict)}")
+        return tau_2
+
     def run_stage_3(self, task_config: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str]:
         """
         Stage 3: Integrated Task Execution (tau^(3))
@@ -274,6 +345,15 @@ class AgeMemPipeline:
             f"If the conversation grows long, call `Summary_context` or `Filter_context` "
             f"to shrink it before older messages are truncated."
         )
+        if getattr(self, "use_plan", False):
+            plan = getattr(self.agent, "accepted_plan", None)
+            if isinstance(plan, dict):
+                stage3_instruction += ("\nYour accepted plan:\n" + format_plan(plan)
+                                       + "\nFollow it. If it turns out to be wrong, call `Submit_plan` "
+                                         "with the corrected plan before changing the query.")
+            else:
+                stage3_instruction += ("\nNo plan was accepted. Call `Submit_plan` once you know the "
+                                       "tables, joins, filters and output columns, then write the query.")
 
         self.agent.history_messages.append({
             "role": "user",
@@ -290,10 +370,15 @@ class AgeMemPipeline:
             # Stage 3 must leave result.csv: the first Terminate without it gets one reminder
             self.agent.require_result_file = True
             self.agent.result_reminder_step = None
+            # ... and when it terminates, the file is checked by rules (see result_check)
+            self.agent.check_result_on_terminate = bool(getattr(self, "check_result", False))
+            self.agent.result_revisions = 0
+            self.agent._flagged_result_hash = None
             try:
                 done, result = self.agent.run(on_step=_s3_step)
             finally:
                 self.agent.require_result_file = False
+                self.agent.check_result_on_terminate = False
 
         tau_3 = self.agent.get_trajectory()
         logger.info(f"Stage 3 Complete. Task Done: {done}, Result: {result}")
@@ -328,8 +413,8 @@ class AgeMemPipeline:
         M_t is reset at Stage 1 start unless preserve_initial_memory is True.
         Trajectory lists are cleared between stages so each tau is disjoint.
 
-        With use_stage2=False (default) Stage 2 is skipped: tau_2 is empty and Stage 3
-        continues in Stage 1's context. With use_stage2=True the STM is hard-reset
+        With use_stage2=False (default) the distractor stage is skipped and Stage 3
+        continues in Stage 1's context; tau_2 holds the plan stage (empty with use_plan=False). With use_stage2=True the STM is hard-reset
         between Stage 1 and Stage 2, and if `distractors` is provided the same messages
         are injected in Stage 2 (for reproducibility across K rollouts of the same task).
         """
@@ -345,10 +430,18 @@ class AgeMemPipeline:
                 distractors=distractors,
             )
             early_result_stage2 = self._discard_early_result("Stage 2")
+        elif getattr(self, "use_plan", False):
+            seen_text = "\n".join(str(s.get("observation", ""))
+                                  for s in (tau_1 or {}).get("trajectory", []) or [])
+            tau_2 = self.run_plan_stage(task_config, seen_text=seen_text)
+            early_result_stage2 = self._discard_early_result("Stage 2")
         else:
             tau_2 = {"trajectory": []}
             early_result_stage2 = False
         tau_3, done, result = self.run_stage_3(task_config)
+        plan = getattr(self.agent, "accepted_plan", None)
+        plan_attempts = getattr(self.agent, "plan_attempts", 0)
+        result_revisions = getattr(self.agent, "result_revisions", 0)
 
         unified_trajectory = {
             "task_id": task_config.get("instance_id", "unknown"),
@@ -358,6 +451,9 @@ class AgeMemPipeline:
             "tau_3": tau_3,
             "final_done": done,
             "final_result": result,
+            "plan": plan if isinstance(plan, dict) else None,
+            "plan_attempts": plan_attempts if isinstance(plan_attempts, int) else 0,
+            "result_revisions": result_revisions if isinstance(result_revisions, int) else 0,
             "memories_count": len(self.agent.memory_store.memories),
             "execution_time": round(time.time() - start_time, 2),
             "early_result_discarded": {"stage_1": early_result_stage1, "stage_2": early_result_stage2},

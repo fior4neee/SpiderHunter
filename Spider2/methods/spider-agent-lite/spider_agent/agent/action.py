@@ -518,6 +518,41 @@ class Add_memory(Action):
 
 
 @dataclass
+class Submit_plan(Action):
+    action_type: str = field(default="submit_plan", init=False, repr=False)
+    plan: Dict[str, Any] = field(default_factory=dict, metadata={"help": "Query plan dict"})
+    parse_error: str = field(default="", repr=False, compare=False)
+
+    @classmethod
+    def get_action_description(cls) -> str:
+        return """
+## Submit_plan Action
+* Signature: Submit_plan(plan={"tables": [...], "join_keys": [...], "filters": [...], "output_columns": [...], "grain": "..."})
+* Description: Submits your query plan for checking before you write the answer. `tables` are the tables you will read, `join_keys` say how they join ("a.col = b.col", empty for one table), `filters` are dicts with `column` and the exact `value` you saw in the data, `output_columns` are the columns of the answer, and `grain` says what one row of the answer is. The plan is checked against the database: tables and columns must exist and filter values must have appeared in a query result. If it is rejected you are told why and can submit again.
+* Example: Submit_plan(plan={"tables": ["covid19_open_data.covid19_open_data"], "join_keys": [], "filters": [{"column": "country_name", "value": "United States of America"}], "output_columns": ["date", "growth_rate"], "grain": "one row per date"})
+"""
+
+    @classmethod
+    def parse_action_from_text(cls, text: str) -> Optional[Action]:
+        match = re.search(r'Submit_plan\(\s*(?:plan\s*=\s*)?(\{.*\})\s*\)', text, flags=re.DOTALL)
+        if not match:
+            return None
+        raw = match.group(1)
+        import ast, json
+        for loader in (ast.literal_eval, json.loads):
+            try:
+                plan = loader(raw)
+                if isinstance(plan, dict):
+                    return cls(plan=plan)
+            except Exception:
+                continue
+        return cls(plan={}, parse_error="The plan could not be read: it must be one valid Python/JSON dict.")
+
+    def __repr__(self) -> str:
+        return f'Submit_plan(plan={self.plan})'
+
+
+@dataclass
 class Update_memory(Action):
     action_type: str = field(default="update_memory", init=False, repr=False)
     memory_id: str = field(default="", metadata={"help": "Unique ID of the memory entry"})

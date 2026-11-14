@@ -159,12 +159,19 @@ class CompositeRewardCalculator:
         - R_maintenance: 1.0 only if an Update_memory / Delete_memory call was
           effective (materially changed content, or removed a near-duplicate).
 
-        Tasks without a gold SQL cannot be judged: storage and relevance are then a
-        neutral constant for every rollout, so they do not move the group advantage.
+        Tasks without a gold SQL are scored against ``reference_sql``: the answer SQL of
+        the group's rollouts whose result matched the gold answer. If no rollout passed
+        (or none wrote its answer with a SQL action) storage and relevance are a neutral
+        constant (0.5, not 0) for every rollout, so they do not move the group advantage.
         Sub-scores are kept in ``self.last_memory_breakdown``.
         """
         question = trajectory.get("question", "") or trajectory.get("tau_1", {}).get("Task", "")
+        # Gold SQL if the task has one; otherwise the answer SQL of the group's rollouts
+        # that matched the gold result (set by StepwiseGRPO.compute_group_advantages)
         gold_sql = trajectory.get("gold_sql") or ""
+        source = "gold_sql" if gold_sql.strip() else None
+        if not source and (trajectory.get("reference_sql") or "").strip():
+            gold_sql, source = trajectory["reference_sql"], "passing_rollouts"
         added = mr.new_memories(trajectory)
 
         r_maintenance, maint_stats = mr.effective_maintenance(trajectory)
@@ -175,7 +182,8 @@ class CompositeRewardCalculator:
             r_storage = mr.NEUTRAL_SCORE
             r_relevance = mr.NEUTRAL_SCORE
         else:
-            r_relevance, rel_info = mr.step_relevance(trajectory, gold_sql)
+            r_relevance, rel_info = mr.step_relevance(
+                trajectory, gold_sql, schema_columns=trajectory.get("schema_columns"))
             if not added:
                 r_storage = 0.0
             elif self.w_storage > 0:
@@ -196,6 +204,8 @@ class CompositeRewardCalculator:
             "r_relevance_add": rel_info.get("add_score"),
             "r_relevance_retrieve": rel_info.get("retrieve_score"),
             "relevance_steps": rel_info.get("steps", []),
+            "relevance_source": source,
+            "gold_coverage": rel_info.get("coverage"),
             "new_memories": len(added),
             "has_gold_sql": bool(gold_sql.strip()),
             "storage_judged": judged,
@@ -340,6 +350,13 @@ class StepwiseGRPO:
         """
         K = len(group_trajectories)
         assert K > 0, "Trajectory group G cannot be empty."
+
+        # Tasks without a gold SQL: use the answer SQL of the rollouts that passed as the
+        # reference for the memory reward. With no passing rollout it stays neutral.
+        if not any((t.get("gold_sql") or "").strip() for t in group_trajectories):
+            ref = mr.reference_sql_from_group(group_trajectories, eval_results)
+            for t in group_trajectories:
+                t["reference_sql"] = ref or None
 
         rewards = []
         breakdowns = []
