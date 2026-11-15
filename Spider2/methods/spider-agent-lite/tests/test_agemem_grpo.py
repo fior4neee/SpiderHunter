@@ -3102,5 +3102,48 @@ class TestModelCallSurvivesDroppedConnection(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class TestRolloutInputCleanup(unittest.TestCase):
+    """Database copies are removed from a rollout's folder after it is scored."""
+
+    def _make(self):
+        base = tempfile.mkdtemp()
+        src, out = os.path.join(base, "src"), os.path.join(base, "out")
+        os.makedirs(os.path.join(src, "schema")); os.makedirs(os.path.join(out, "schema"))
+        for d in (src, out):
+            with open(os.path.join(d, "db.sqlite"), "wb") as f:
+                f.write(b"x" * 5000)
+            with open(os.path.join(d, "schema", "t.json"), "w") as f:
+                f.write("{}")
+        with open(os.path.join(out, "result.csv"), "w") as f:
+            f.write("a\n" * 3000)
+        return base, src, out
+
+    def test_large_copied_input_removed_and_agent_files_kept(self):
+        import shutil
+        import run_agemem_training as r
+        base, src, out = self._make()
+        try:
+            freed = r.remove_copied_inputs(out, src, min_bytes=1000)
+            self.assertEqual(freed, 5000)
+            self.assertFalse(os.path.exists(os.path.join(out, "db.sqlite")))
+            self.assertTrue(os.path.exists(os.path.join(out, "result.csv")))       # agent's file, large
+            self.assertTrue(os.path.exists(os.path.join(out, "schema", "t.json")))  # small input
+            self.assertTrue(os.path.exists(os.path.join(src, "db.sqlite")))        # source untouched
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_zero_threshold_and_same_folder_remove_nothing(self):
+        import shutil
+        import run_agemem_training as r
+        base, src, out = self._make()
+        try:
+            self.assertEqual(r.remove_copied_inputs(out, src, min_bytes=0), 0)
+            self.assertEqual(r.remove_copied_inputs(src, src, min_bytes=1), 0)
+            self.assertTrue(os.path.exists(os.path.join(out, "db.sqlite")))
+            self.assertTrue(os.path.exists(os.path.join(src, "db.sqlite")))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

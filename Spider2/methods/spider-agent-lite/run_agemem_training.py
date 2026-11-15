@@ -774,6 +774,41 @@ def _compare_pandas_table(pred: pd.DataFrame, gold: pd.DataFrame, condition_cols
     return 1
 
 
+# Copied task inputs at or above this size (the databases) are deleted from a rollout's
+# folder once the rollout has been evaluated. 0 keeps everything.
+ROLLOUT_INPUT_PRUNE_BYTES = 1_000_000
+
+
+def remove_copied_inputs(rollout_dir: str, source_dir: str,
+                         min_bytes: Optional[int] = None) -> int:
+    """Delete from ``rollout_dir`` the large files that were copied in from
+    ``source_dir`` (same relative path). Files the agent created, such as result.csv,
+    and small inputs are kept. Returns the number of bytes freed."""
+    if min_bytes is None:
+        min_bytes = ROLLOUT_INPUT_PRUNE_BYTES
+    if min_bytes <= 0 or not os.path.isdir(rollout_dir) or not os.path.isdir(source_dir):
+        return 0
+    rollout_abs, source_abs = os.path.abspath(rollout_dir), os.path.abspath(source_dir)
+    if rollout_abs == source_abs or rollout_abs.startswith(source_abs + os.sep):
+        return 0
+    freed = 0
+    for root, _dirs, files in os.walk(source_abs):
+        for name in files:
+            rel = os.path.relpath(os.path.join(root, name), source_abs)
+            target = os.path.join(rollout_abs, rel)
+            if os.path.islink(target) or not os.path.isfile(target):
+                continue
+            size = os.path.getsize(target)
+            if size < min_bytes:
+                continue
+            try:
+                os.remove(target)
+                freed += size
+            except OSError as e:
+                logger.warning(f"Could not remove copied input {target}: {e}")
+    return freed
+
+
 def evaluate_rollout(instance_id: str, rollout_mnt_dir: str, gold_dir: str) -> Dict[str, Any]:
     eval_standard_path = os.path.join(gold_dir, "spider2lite_eval.jsonl")
     gold_exec_dir = os.path.join(gold_dir, "exec_result")
@@ -963,6 +998,10 @@ def _run_single_rollout(
 
     eval_result = evaluate_rollout(instance_id, rollout_mnt_dir, gold_dir)
     logger.info(f"Rollout {k} eval: exec_acc={eval_result['exec_acc']}, error={eval_result.get('error', 'none')}")
+    # The database copies are no longer needed once the result has been scored
+    freed = remove_copied_inputs(rollout_mnt_dir, os.path.join(source_data_dir, instance_id))
+    if freed:
+        logger.info(f"Rollout {k}: removed copied inputs from its folder ({freed / 1e6:.0f} MB)")
 
     rollout_logprobs = []
     for stage_key in ["tau_1", "tau_2", "tau_3"]:
@@ -1469,6 +1508,9 @@ def main():
                         help="Step budget of the plan stage.")
     parser.add_argument("--no_result_check", action="store_true", default=False,
                         help="Do not check result.csv by rules when the agent terminates.")
+    parser.add_argument("--keep_rollout_inputs", action="store_true", default=False,
+                        help="Keep the database copies in each rollout's output folder "
+                             "(by default they are deleted after the rollout is scored)")
     parser.add_argument("--keep_context", action="store_true", default=False,
                         help="Let Stage 3 continue in the conversation of the earlier stages. Off by "
                              "default: the conversation is cleared and files made before Stage 3 are "
@@ -1543,6 +1585,9 @@ def main():
 
     args = parser.parse_args()
     start_log_file()
+    if args.keep_rollout_inputs:
+        global ROLLOUT_INPUT_PRUNE_BYTES
+        ROLLOUT_INPUT_PRUNE_BYTES = 0
 
     API_PREFIXES = ("gpt", "o1", "claude", "azure", "mixtral", "deepseek",
                     "codellama", "mistralai", "gemini")
