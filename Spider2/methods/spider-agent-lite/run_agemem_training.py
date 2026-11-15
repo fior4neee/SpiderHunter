@@ -34,19 +34,25 @@ from spider_agent.agent.memory import Embedder
 EMBEDDING_CACHE_NAME = "memory_embedding_cache_all-mpnet-base-v2.npz"
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 
-os.makedirs("logs", exist_ok=True)
-datetime_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-log_file_path = os.path.join("logs", f"agemem_training_{datetime_str}.log")
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(log_file_path, encoding="utf-8"),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
+LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=[logging.StreamHandler(sys.stdout)])
 logger = logging.getLogger("run_agemem_training")
+log_file_path = None
+
+
+def start_log_file(log_dir: str = "logs") -> str:
+    """Create this run's log file and send all logging to it as well as the console.
+    Called once from main(), after the arguments are parsed: importing this module (the
+    unit tests) or asking for --help writes no log file."""
+    global log_file_path
+    if log_file_path is None:
+        os.makedirs(log_dir, exist_ok=True)
+        log_file_path = os.path.join(
+            log_dir, f"agemem_training_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+        handler = logging.FileHandler(log_file_path, encoding="utf-8")
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        logging.getLogger().addHandler(handler)
+    return log_file_path
 
 
 # ---------------------------------------------------------------------------
@@ -1536,6 +1542,7 @@ def main():
                         help="Path to existing adapter on remote for trainer resume")
 
     args = parser.parse_args()
+    start_log_file()
 
     API_PREFIXES = ("gpt", "o1", "claude", "azure", "mixtral", "deepseek",
                     "codellama", "mistralai", "gemini")

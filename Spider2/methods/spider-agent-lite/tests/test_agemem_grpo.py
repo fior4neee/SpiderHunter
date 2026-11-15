@@ -3046,6 +3046,26 @@ class TestTruncationPenalty(unittest.TestCase):
         self.assertEqual(a.context_truncation_steps, [])
 
 
+class TestLogFile(unittest.TestCase):
+    """Only a real run writes a log file; importing the run script does not."""
+
+    def test_import_creates_no_log_file_and_start_creates_one(self):
+        import logging
+        import run_agemem_training as r
+        self.assertIsNone(r.log_file_path)
+        self.assertFalse(any(isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers))
+        d = tempfile.mkdtemp()
+        try:
+            path = r.start_log_file(d)
+            self.assertEqual(r.start_log_file(d), path)                 # second call: same file
+            self.assertEqual(len(os.listdir(d)), 1)
+        finally:
+            for h in [h for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler)]:
+                logging.getLogger().removeHandler(h)
+                h.close()
+            r.log_file_path = None
+
+
 class TestModelCallSurvivesDroppedConnection(unittest.TestCase):
     """A dropped SSH tunnel must not use up a model call's attempts."""
 
