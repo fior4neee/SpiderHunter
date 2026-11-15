@@ -884,7 +884,7 @@ class TestTrainingStepCap(unittest.TestCase):
         self.assertEqual(cls(c("tau_3", "BIGQUERY_EXEC_SQL(q)"), 5), "solve")
         self.assertEqual(cls(c("tau_3", "Submit_plan(plan={})"), 5), "solve")
         self.assertEqual(cls(c("tau_3", "Bash(code='python solve.py')"), 5), "solve")
-        self.assertEqual(cls(c("tau_3", "Terminate(output='r')", idx=5), 5), "solve")
+        self.assertEqual(cls(c("tau_3", "Terminate(output='r')", idx=5), 5), "finish")
         self.assertIsNone(cls(c("tau_3", "Terminate(output='r')", idx=2), 5))     # answer-check retry
         self.assertIsNone(cls(c("tau_1", "Terminate(output='s1')"), 5))
         self.assertEqual(cls(c("tau_2", "Submit_plan(plan={})"), 5), "plan")
@@ -900,7 +900,7 @@ class TestTrainingStepCap(unittest.TestCase):
 
     def test_no_cap_still_drops_untrained_steps(self):
         out = self._select(cap=0)
-        self.assertTrue(all(c["select_class"] in ("solve", "plan", "memory", "other") for c in out))
+        self.assertTrue(all(c["select_class"] in ("solve", "plan", "memory", "other", "finish") for c in out))
         acts = [c["action"] for c in out]
         self.assertNotIn("Terminate(output='stage_1_complete')", acts)
         # memory steps: only credited ones, only from positive-advantage rollouts (r0, r2)
@@ -921,11 +921,21 @@ class TestTrainingStepCap(unittest.TestCase):
             self.assertEqual(max(per) - min(per), 0)
         self.assertEqual(out, sorted(out, key=lambda c: (c["rollout"], c["stage"], c["step_idx"])))
 
-    def test_solve_order_is_last_query_then_terminate_then_earlier(self):
-        out = self._select(cap=10)                          # 6 solve -> first picks of each rollout
+    def test_solve_order_is_latest_first_and_skips_the_final_terminate(self):
+        out = self._select(cap=10)                          # 6 solve -> latest steps of each rollout
         solve = [c for c in out if c["select_class"] == "solve"]
-        self.assertTrue(all(c["step_idx"] in (6, 7) for c in solve))
+        self.assertEqual(len(solve), 6)
+        self.assertFalse(any(c["action"].startswith("Terminate") for c in out))
         self.assertEqual(sum(c["step_idx"] == 6 for c in solve), 4)     # last query of every rollout first
+        self.assertTrue(all(c["step_idx"] in (5, 6) for c in solve))
+
+    def test_final_terminate_only_fills_slots_nothing_else_can(self):
+        everything = self._select(cap=0)
+        n_finish = sum(c["select_class"] == "finish" for c in everything)
+        self.assertEqual(n_finish, 4)
+        one_short = self._select(cap=len(everything) - 1)
+        self.assertEqual(sum(c["select_class"] == "finish" for c in one_short), n_finish - 1)
+        self.assertEqual(sum(c["select_class"] != "finish" for c in one_short), len(everything) - n_finish)
 
     def test_unused_quota_flows_to_other_classes(self):
         cands = [c for c in self._make() if c["stage"] != "tau_2"]      # no plan steps

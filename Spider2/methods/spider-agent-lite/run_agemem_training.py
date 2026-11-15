@@ -181,13 +181,15 @@ _UNTRAINED_RE = re.compile(r"^(?:Update_memory|Delete_memory|None)\b")
 def classify_training_step(c: Dict[str, Any], last_tau3_idx: Optional[int]) -> Optional[str]:
     """Training class of one candidate step, or None if it is never trained.
 
-      solve   Stage 3 steps that plan, query, write or finish the answer (Submit_plan,
-              SQL, scripts and file edits, the final Terminate)
+      solve   Stage 3 steps that plan, query or write the answer (Submit_plan, SQL,
+              scripts and file edits)
       plan    plan-stage steps (Submit_plan and the SQL run to confirm a plan)
       memory  Add_memory / Retrieve_memory steps that brought in gold terms
               (memory_score > 0), and only from rollouts with a positive advantage:
               a useful memory in a rollout that then failed is not pushed down
       other   remaining exploration SQL and context tools
+      finish  the Terminate that ends Stage 3: a fixed one-line reply, so it is only
+              trained when every other class has run out of steps
 
     Never trained: Add_memory / Retrieve_memory with no credit, Update_memory,
     Delete_memory, unparsed steps, and every Terminate except the one that ends Stage 3.
@@ -197,7 +199,7 @@ def classify_training_step(c: Dict[str, Any], last_tau3_idx: Optional[int]) -> O
     if _UNTRAINED_RE.match(action):
         return None
     if action.startswith("Terminate"):
-        return "solve" if stage == "tau_3" and c.get("step_idx") == last_tau3_idx else None
+        return "finish" if stage == "tau_3" and c.get("step_idx") == last_tau3_idx else None
     if _SCORED_MEMORY_RE.match(action):
         if float(c.get("memory_score") or 0.0) > 0 and float(c.get("advantage") or 0.0) > 0:
             return "memory"
@@ -230,11 +232,11 @@ def select_training_steps(
     ``plan_share`` to plan steps and the rest to memory steps; unused quota flows to
     solve, plan, memory, then other. Within a class steps are taken round-robin across
     rollouts, so passing and failing rollouts both stay represented:
-      solve   per rollout: the last non-Terminate step, the final Terminate, then
-              earlier steps from latest to earliest
+      solve   per rollout: from the latest step to the earliest
       plan    latest first (the accepted plan before the rejected ones)
       memory  highest memory_score first
       other   random
+      finish  (the final Terminate) only fills slots no other class could use
 
     ``split`` = (stage 1, stage 2, stage 3) replaces the shares with step counts:
     memory steps, plan steps and solve steps. Whatever the three leave of the cap goes
@@ -250,7 +252,7 @@ def select_training_steps(
         if c.get("stage") == "tau_3":
             last_tau3[c.get("rollout")] = max(last_tau3.get(c.get("rollout"), -1), int(c.get("step_idx") or 0))
 
-    classes: Dict[str, Dict[Any, List[int]]] = {"solve": {}, "plan": {}, "memory": {}, "other": {}}
+    classes: Dict[str, Dict[Any, List[int]]] = {"solve": {}, "plan": {}, "memory": {}, "other": {}, "finish": {}}
     for i, c in enumerate(candidates):
         cls = classify_training_step(c, last_tau3.get(c.get("rollout")))
         too_long = (max_prompt_chars and c.get("prompt_chars") is not None
@@ -265,8 +267,6 @@ def select_training_steps(
 
     for r, idxs in classes["solve"].items():
         idxs.sort(key=lambda i: candidates[i]["step_idx"], reverse=True)
-        if len(idxs) > 1 and str(candidates[idxs[0]].get("action", "")).startswith("Terminate"):
-            idxs[0], idxs[1] = idxs[1], idxs[0]
     for r, idxs in classes["plan"].items():
         idxs.sort(key=lambda i: candidates[i]["step_idx"], reverse=True)
     for r, idxs in classes["memory"].items():
@@ -299,7 +299,7 @@ def select_training_steps(
         chosen += round_robin(classes["solve"], solve_quota, set(chosen))
         chosen += round_robin(classes["plan"], plan_quota, set(chosen))
         chosen += round_robin(classes["memory"], max_steps - len(chosen), set(chosen))
-    for cls in ("solve", "plan", "memory", "other"):
+    for cls in ("solve", "plan", "memory", "other", "finish"):
         if len(chosen) >= max_steps:
             break
         chosen += round_robin(classes[cls], max_steps - len(chosen), set(chosen))
@@ -1233,7 +1233,8 @@ def run_grpo_training_loop(
             logger.info(
                 f"Selected {len(experience_buffer)}/{total_candidates} steps for training "
                 f"(cap={max_train_steps}; solve={counts.get('solve', 0)}, plan={counts.get('plan', 0)}, "
-                f"memory={counts.get('memory', 0)}, other={counts.get('other', 0)})"
+                f"memory={counts.get('memory', 0)}, other={counts.get('other', 0)}, "
+                f"final Terminate={counts.get('finish', 0)})"
             )
 
             if experience_buffer:
