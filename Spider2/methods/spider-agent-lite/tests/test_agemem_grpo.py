@@ -929,6 +929,19 @@ class TestTrainingStepCap(unittest.TestCase):
         self.assertEqual(sum(c["step_idx"] == 6 for c in solve), 4)     # last query of every rollout first
         self.assertTrue(all(c["step_idx"] in (5, 6) for c in solve))
 
+    def test_file_look_bash_filter_keeps_commands_that_do_work(self):
+        from run_agemem_training import is_file_look_bash as look
+        for a in ('Bash(code="ls -la")', 'Bash(code="cat result.csv")', "Bash(code='head -5 x.csv')",
+                  'Bash(code="cd /workspace && ls DB_schema")', 'Bash(code="wc -l result.csv && head -5 result.csv")',
+                  'Bash(code="cat a.md | grep -i date")', 'Bash(code="ls missing 2>/dev/null")',
+                  'Bash(code="ls x 2>&1")'):
+            self.assertTrue(look(a), a)
+        for a in ('Bash(code="cd /workspace && python3 solve.py 2>&1")', 'Bash(code="python solve.py")',
+                  'Bash(code="cat part.csv > result.csv")', 'Bash(code="cd /workspace && cat a.csv >> result.csv")',
+                  'Bash(code="ls && bq query --use_legacy_sql=false < q.sql")',
+                  'BIGQUERY_EXEC_SQL(sql_query="select 1")', 'Terminate(output="result.csv")'):
+            self.assertFalse(look(a), a)
+
     def test_final_terminate_only_fills_slots_nothing_else_can(self):
         everything = self._select(cap=0)
         n_finish = sum(c["select_class"] == "finish" for c in everything)

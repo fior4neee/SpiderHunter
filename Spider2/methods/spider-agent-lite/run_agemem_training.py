@@ -178,6 +178,26 @@ _SCORED_MEMORY_RE = re.compile(r"^(?:Add_memory|Retrieve_memory)\b")
 _UNTRAINED_RE = re.compile(r"^(?:Update_memory|Delete_memory|None)\b")
 
 
+_BASH_CODE_RE = re.compile(r'^Bash\(code=(["\'])(.*)\1\)\s*$', re.DOTALL)
+_BASH_LOOK_RE = re.compile(r'^(?:ls|cat|head|tail|grep|wc|echo|pwd|cd|find|file|du|df)\b', re.IGNORECASE)
+
+
+def is_file_look_bash(action: str) -> bool:
+    """True for a Bash step that only looks around (ls, cat, head, grep ...): these are
+    not trained. A command that also runs something (`cd /workspace && python solve.py`)
+    or writes a file (`cat a.csv > result.csv`) is real work and is kept."""
+    action = str(action or "")
+    if not action.startswith("Bash("):
+        return False
+    m = _BASH_CODE_RE.match(action.strip())
+    code = m.group(2) if m else action[len("Bash("):]
+    code = re.sub(r'^code=["\']?', "", code)
+    if re.search(r'(?<![0-9&])>{1,2}\s*(?!/dev/null|&)\S', code):          # writes a file
+        return False
+    parts = [p.strip() for p in re.split(r'&&|\|\||;|\n|\|', code) if p.strip()]
+    return bool(parts) and all(_BASH_LOOK_RE.match(p) for p in parts)
+
+
 def classify_training_step(c: Dict[str, Any], last_tau3_idx: Optional[int]) -> Optional[str]:
     """Training class of one candidate step, or None if it is never trained.
 
@@ -1190,7 +1210,6 @@ def run_grpo_training_loop(
             logger.info(f"Skipping GRPO update for {instance_id}: all {num_rollouts_K} rollouts correct")
         if training_client is not None and train_skip_reason is None:
             experience_buffer = []
-            _bash_skip = re.compile(r'^Bash\(code=["\'](?:ls|cat|head|tail|grep|wc|echo|pwd|cd|find|file|du|df)\b', re.IGNORECASE)
             skipped_steps = 0
             for rollout_idx, (r_k, A_T, annotated_steps) in enumerate(processed_group):
                 # Per-step memory credit (gold terms each Add / Retrieve step brought in)
@@ -1200,7 +1219,7 @@ def run_grpo_training_loop(
                                  for m in (bd.get("memory", {}) or {}).get("relevance_steps", []) or []}
                 for step in annotated_steps:
                     action_str = step.get("action", "")
-                    if _bash_skip.search(action_str):
+                    if is_file_look_bash(action_str):
                         skipped_steps += 1
                         continue
                     msgs = step.get("training_messages")
