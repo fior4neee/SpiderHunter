@@ -3015,5 +3015,41 @@ class TestTruncationPenalty(unittest.TestCase):
         self.assertEqual(a.context_truncation_steps, [])
 
 
+class TestModelCallSurvivesDroppedConnection(unittest.TestCase):
+    """A dropped SSH tunnel must not use up a model call's attempts."""
+
+    def test_waits_for_the_connection_to_return(self):
+        import requests
+        from spider_agent.agent import models
+        ok = MagicMock()
+        calls = [requests.exceptions.ConnectionError("refused")] * 5 + [ok]
+        with patch.object(models.requests, "post", side_effect=calls) as post, \
+                patch.object(models.time, "sleep") as sleep:
+            self.assertIs(models._post_waiting_for_connection("http://x", {}), ok)
+        self.assertEqual(post.call_count, 6)
+        self.assertEqual(sleep.call_count, 5)
+
+    def test_gives_up_after_the_wait_limit(self):
+        import requests
+        from spider_agent.agent import models
+        clock = iter(range(0, 100000, 400))
+        with patch.object(models.requests, "post", side_effect=requests.exceptions.ConnectionError("refused")), \
+                patch.object(models.time, "sleep"), \
+                patch.object(models.time, "time", side_effect=lambda: next(clock)), \
+                patch.object(models, "VLLM_CONNECT_WAIT_SECONDS", 900.0):
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                models._post_waiting_for_connection("http://x", {})
+
+    def test_other_errors_are_raised_at_once(self):
+        import requests
+        from spider_agent.agent import models
+        with patch.object(models.requests, "post", side_effect=requests.exceptions.ReadTimeout("slow")) as post, \
+                patch.object(models.time, "sleep") as sleep:
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                models._post_waiting_for_connection("http://x", {})
+        self.assertEqual(post.call_count, 1)
+        sleep.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -67,6 +67,34 @@ def _vllm_retry_with_smaller_budget(endpoint, request_body):
             return False, "unknown_error", None
 
 
+# How long a model call waits for the server to become reachable again (an SSH tunnel
+# that dropped and is reconnecting) before it counts as a failed attempt
+VLLM_CONNECT_WAIT_SECONDS = float(os.environ.get("VLLM_CONNECT_WAIT_SECONDS", "900"))
+VLLM_CONNECT_POLL_SECONDS = 10.0
+
+
+def _post_waiting_for_connection(endpoint, request_body, timeout=300):
+    """requests.post that sits out a dropped connection. A refused or reset connection
+    says nothing about the request itself, so it is retried every few seconds for up to
+    VLLM_CONNECT_WAIT_SECONDS instead of using up the caller's three attempts (which a
+    one-minute tunnel drop exhausts). Other errors are raised at once."""
+    deadline = None
+    while True:
+        try:
+            return requests.post(endpoint, json=request_body, timeout=timeout)
+        except requests.exceptions.ConnectionError as e:
+            if isinstance(e, requests.exceptions.Timeout):
+                raise
+            now = time.time()
+            if deadline is None:
+                deadline = now + VLLM_CONNECT_WAIT_SECONDS
+                logger.warning("vLLM unreachable (%s); waiting up to %.0fs for the connection to return",
+                               str(e)[:120], VLLM_CONNECT_WAIT_SECONDS)
+            if now >= deadline:
+                raise
+            time.sleep(VLLM_CONNECT_POLL_SECONDS)
+
+
 def call_llm(payload):
     model = payload["model"]
     stop = ["Observation:","\n\n\n\n","\n \n \n"]
@@ -178,7 +206,7 @@ def call_llm(payload):
 
         for i in range(3):
             try:
-                response = requests.post(endpoint, json=request_body, timeout=300)
+                response = _post_waiting_for_connection(endpoint, request_body, timeout=300)
                 response.raise_for_status()
                 resp_json = response.json()
                 choice = resp_json["choices"][0]
