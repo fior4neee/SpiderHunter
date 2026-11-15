@@ -1,5 +1,6 @@
 import logging
 import copy
+import shlex
 import time
 from typing import Dict, List, Any, Tuple, Optional
 from spider_agent.agent.agents import AgeMemAgent
@@ -61,6 +62,14 @@ RULES:
 """
 
 
+# Last sentence of Stage 1 rule 5, and what replaces it when the conversation is cleared
+# before Stage 3 (clear_before_solve)
+STAGE1_CARRY_OVER_KEPT = "You will produce the answer in the next stage, with everything you saw here still in context."
+STAGE1_CARRY_OVER_CLEARED = (
+    "You will produce the answer in a later stage. Before it, this conversation is cleared and\n"
+    "   the files you created here are deleted: only Long-Term Memory and your plan carry over,\n"
+    "   so store everything you will need to write the query.")
+
 STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM = """
 === STAGE 1: EXPLORE THE DATABASE AND BUILD LONG-TERM MEMORY ===
 
@@ -102,7 +111,8 @@ class AgeMemPipeline:
         when a plan is accepted or the step budget runs out. A result.csv written
         before Stage 3 is deleted.
     Stage 3: Task execution (tau_3)
-      - Continues in the same context (no STM reset), retrieves from M_t and writes
+      - Starts from a cleared context (clear_before_solve, the default; with False it
+        continues in the same context), retrieves from M_t and writes
         the answer. Summary_context / Filter_context are available if the context
         grows long. With check_result=True, result.csv is checked by rules when the
         agent terminates and it can revise up to twice.
@@ -139,6 +149,7 @@ class AgeMemPipeline:
         use_plan: bool = True,
         max_plan_steps: int = 8,
         check_result: bool = True,
+        clear_before_solve: bool = True,
     ):
         self.agent = agent
         self.env = env
@@ -152,6 +163,10 @@ class AgeMemPipeline:
         self.use_plan = use_plan and not use_stage2
         self.max_plan_steps = max_plan_steps
         self.check_result = check_result and not use_stage2
+        # Stage 3 starts from the system message alone: memories and the plan are the only
+        # things carried over from the earlier stages (the legacy pipeline resets before Stage 2)
+        self.clear_before_solve = clear_before_solve and not use_stage2
+        self._workspace_files = None
         self._base_system_text = None
 
     def run_stage_1(self, task_config: Dict[str, Any], preserve_initial_memory: bool = False) -> Dict[str, Any]:
@@ -197,7 +212,10 @@ class AgeMemPipeline:
                 stage1_sys += STAGE1_EXPLORATION_SYSTEM_ADDENDUM
             else:
                 # The question stays visible: exploration is aimed at it
-                stage1_sys = self._base_system_text + STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM
+                addendum = STAGE1_QUESTION_AWARE_SYSTEM_ADDENDUM
+                if getattr(self, "clear_before_solve", False):
+                    addendum = addendum.replace(STAGE1_CARRY_OVER_KEPT, STAGE1_CARRY_OVER_CLEARED)
+                stage1_sys = self._base_system_text + addendum
             self.agent.history_messages[0]["content"][0]["text"] = stage1_sys
 
             def _s1_step(step, total):
@@ -309,6 +327,11 @@ class AgeMemPipeline:
             f"Bash and file actions are disabled in this stage and will not be executed. "
             f"Do NOT write result.csv in this stage: it would be deleted."
         )
+        if getattr(self, "clear_before_solve", False):
+            plan_instruction += (
+                " After this stage the conversation is cleared: the answer stage sees only your "
+                "accepted plan and Long-Term Memory, so put the exact table names, join keys and "
+                "filter values in the plan, and store anything else you need with `Add_memory`.")
         self.agent.history_messages.append({
             "role": "user",
             "content": [{"type": "text", "text": f"Observation: {plan_instruction}"}]
@@ -343,8 +366,14 @@ class AgeMemPipeline:
         """
         logger.info("=== STARTING STAGE 3: Integrated Task Execution (tau_3) ===")
 
-        # Clear trajectory lists so tau_3 contains only Stage 3 steps
-        self.agent.clear_trajectory()
+        cleared = bool(getattr(self, "clear_before_solve", False))
+        if cleared:
+            # Start from the system message alone, without the files made so far
+            self.agent.reset_stm()
+            self._remove_new_workspace_files()
+        else:
+            # Clear trajectory lists so tau_3 contains only Stage 3 steps
+            self.agent.clear_trajectory()
 
         # Drop the Stage 1 addendum from the system message (Stage 2 already did this
         # in the legacy pipeline)
@@ -354,7 +383,9 @@ class AgeMemPipeline:
         user_query = task_config.get("question", "")
         stage3_instruction = (
             f"STAGE 3 (Integrated Task Execution): Final User Query: {user_query}\n"
-            f"Your Long-Term Memory M_t contains the knowledge built in Stage 1. "
+            + ("The earlier conversation has been cleared and the files you created were removed. "
+               if cleared else "")
+            + f"Your Long-Term Memory M_t contains the knowledge built in Stage 1. "
             f"First call `Retrieve_memory` with keywords from the task to fetch relevant "
             f"techniques and schema access patterns. Then use those patterns to write and "
             f"execute the final SQL query to generate the answer CSV file. "
@@ -400,6 +431,40 @@ class AgeMemPipeline:
         logger.info(f"Stage 3 Complete. Task Done: {done}, Result: {result}")
         return tau_3, done, result
 
+    def _list_workspace_files(self) -> Optional[set]:
+        """Paths of the files in the work directory, or None if they cannot be listed."""
+        if self.env is None or getattr(self.env, "controller", None) is None:
+            return None
+        work_dir = getattr(self.env, "work_dir", "/workspace")
+        try:
+            out = self.env.controller.execute_command(f"find {work_dir} -type f 2>/dev/null")
+        except Exception as e:
+            logger.warning(f"Could not list the work directory: {e}")
+            return None
+        if not isinstance(out, str):
+            return None
+        return {line.strip() for line in out.splitlines() if line.strip().startswith(work_dir)}
+
+    def _remove_new_workspace_files(self) -> int:
+        """Delete the files created since the rollout started (scripts, saved queries,
+        result files), so Stage 3 cannot reuse them. Returns how many were removed."""
+        before = self._workspace_files
+        now = self._list_workspace_files()
+        if before is None or now is None:
+            return 0
+        new = sorted(now - before)
+        for i in range(0, len(new), 50):
+            try:
+                self.env.controller.execute_command(
+                    "rm -f -- " + " ".join(shlex.quote(f) for f in new[i:i + 50]))
+            except Exception as e:
+                logger.warning(f"Could not remove files created before Stage 3: {e}")
+                return i
+        if new:
+            logger.info(f"Removed {len(new)} file(s) created before Stage 3: "
+                        + ", ".join(f.rsplit('/', 1)[-1] for f in new[:10]))
+        return len(new)
+
     def _discard_early_result(self, stage: str) -> bool:
         """Delete /workspace/result.csv if a stage before Stage 3 wrote it, so the
         scored answer always comes from Stage 3. Returns True if a file was removed."""
@@ -430,12 +495,14 @@ class AgeMemPipeline:
         Trajectory lists are cleared between stages so each tau is disjoint.
 
         With use_stage2=False (default) the distractor stage is skipped and Stage 3
-        continues in Stage 1's context; tau_2 holds the plan stage (empty with use_plan=False). With use_stage2=True the STM is hard-reset
+        starts from a cleared context (or continues in Stage 1's with clear_before_solve=False); tau_2 holds the plan stage (empty with use_plan=False). With use_stage2=True the STM is hard-reset
         between Stage 1 and Stage 2, and if `distractors` is provided the same messages
         are injected in Stage 2 (for reproducibility across K rollouts of the same task).
         """
         start_time = time.time()
 
+        self._workspace_files = (self._list_workspace_files()
+                                 if getattr(self, "clear_before_solve", False) else None)
         tau_1 = self.run_stage_1(task_config, preserve_initial_memory=preserve_initial_memory)
 
         early_result_stage1 = self._discard_early_result("Stage 1")
@@ -473,6 +540,7 @@ class AgeMemPipeline:
             "memories_count": len(self.agent.memory_store.memories),
             "execution_time": round(time.time() - start_time, 2),
             "early_result_discarded": {"stage_1": early_result_stage1, "stage_2": early_result_stage2},
+            "context_cleared_before_stage_3": bool(getattr(self, "clear_before_solve", False)),
         }
 
         return unified_trajectory

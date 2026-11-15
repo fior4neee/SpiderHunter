@@ -848,6 +848,7 @@ def _run_single_rollout(
     use_plan: bool = True,
     plan_steps: int = 8,
     check_result: bool = True,
+    clear_before_solve: bool = True,
 ) -> Dict[str, Any]:
     """Run one complete AgeMem rollout (Stage 2 only with use_stage2). Thread-safe."""
     logger.info(f"--- Rollout {k+1}/{num_rollouts_K} for Task {instance_id} ---")
@@ -909,6 +910,7 @@ def _run_single_rollout(
         use_plan=use_plan,
         max_plan_steps=plan_steps,
         check_result=check_result,
+        clear_before_solve=clear_before_solve,
     )
 
     try:
@@ -972,6 +974,7 @@ def run_grpo_training_loop(
     use_plan: bool = True,
     plan_steps: int = 8,
     check_result: bool = True,
+    clear_before_solve: bool = True,
     beta: float = 0.1,
     train: bool = False,
     learning_rate: float = 1e-5,
@@ -1125,7 +1128,7 @@ def run_grpo_training_loop(
                     s1_steps, s2_steps, s3_steps,
                     initial_memory_store, memory_store_file, gold_dir,
                     task_distractors, _progress_callback, temperature,
-                    use_stage2, use_plan, plan_steps, check_result,
+                    use_stage2, use_plan, plan_steps, check_result, clear_before_solve,
                 ): k
                 for k in range(num_rollouts_K)
             }
@@ -1440,6 +1443,10 @@ def main():
                         help="Step budget of the plan stage.")
     parser.add_argument("--no_result_check", action="store_true", default=False,
                         help="Do not check result.csv by rules when the agent terminates.")
+    parser.add_argument("--keep_context", action="store_true", default=False,
+                        help="Let Stage 3 continue in the conversation of the earlier stages. Off by "
+                             "default: the conversation is cleared and files made before Stage 3 are "
+                             "deleted, so only memories and the plan carry over.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--initial_memory_store", type=str, default=None)
     parser.add_argument("--gold_dir", type=str, default="../../spider2-lite/evaluation_suite/gold")
@@ -1672,6 +1679,7 @@ def main():
         use_plan=not args.no_plan,
         plan_steps=args.max_plan_steps,
         check_result=not args.no_result_check,
+        clear_before_solve=not args.keep_context,
         resume=args.resume,
         initial_memory_store=args.initial_memory_store,
         gold_dir=os.path.abspath(args.gold_dir),

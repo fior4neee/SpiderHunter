@@ -2496,7 +2496,7 @@ class TestPipelineWithoutStage2(unittest.TestCase):
         agent.run.side_effect = lambda on_step=None: (on_step(0, 1), (False, ""))[1]
         out = pipeline.run_unified_pipeline(self.TASK)
         self.assertEqual(labels, ["LTM", "PLAN", "IRMC"])
-        agent.reset_stm.assert_not_called()
+        agent.reset_stm.assert_called_once()                            # cleared before Stage 3
         self.assertTrue(agent.use_plan_tool)
         self.assertIsNone(out["plan"])
         texts = [m["content"][0]["text"] for m in agent.history_messages[1:]]
@@ -2543,8 +2543,73 @@ class TestPipelineWithoutStage2(unittest.TestCase):
         self.assertFalse(pipeline.use_plan)
         self.assertFalse(pipeline.check_result)
 
+    def test_stage_3_starts_from_a_cleared_context_by_default(self):
+        pipeline, agent = self._pipeline()
+        plan = {"tables": ["t"], "join_keys": [], "filters": [],
+                "output_columns": ["a"], "grain": "one row"}
+        calls = []
+        agent.reset_stm.side_effect = lambda: calls.append("reset")
+        def _run(on_step=None):
+            calls.append("run")
+            if len(calls) == 2:                                         # the plan stage accepts a plan
+                agent.accepted_plan = plan
+            return False, ""
+        agent.run.side_effect = _run
+        out = pipeline.run_unified_pipeline(self.TASK)
+        self.assertEqual(calls, ["run", "run", "reset", "run"])         # Stage 1, plan, reset, Stage 3
+        self.assertTrue(out["context_cleared_before_stage_3"])
+        s3 = agent.history_messages[-1]["content"][0]["text"]
+        self.assertIn("earlier conversation has been cleared", s3)
+        self.assertIn("Your accepted plan", s3)
+
+    def test_stage_1_and_plan_prompts_say_the_context_will_be_cleared(self):
+        pipeline, agent = self._pipeline()
+        agent.accepted_plan = None
+        seen = []
+        agent.run.side_effect = lambda on_step=None: (seen.append(
+            (agent.history_messages[0]["content"][0]["text"],
+             agent.history_messages[-1]["content"][0]["text"])), (False, ""))[1]
+        pipeline.run_unified_pipeline(self.TASK)
+        self.assertIn("only Long-Term Memory and your plan carry over", seen[0][0])
+        self.assertNotIn("still in context", seen[0][0])
+        self.assertIn("After this stage the conversation is cleared", seen[1][1])
+
+    def test_keep_context_leaves_the_old_prompts(self):
+        pipeline, agent = self._pipeline(clear_before_solve=False)
+        agent.accepted_plan = None
+        seen = []
+        agent.run.side_effect = lambda on_step=None: (seen.append(
+            (agent.history_messages[0]["content"][0]["text"],
+             agent.history_messages[-1]["content"][0]["text"])), (False, ""))[1]
+        out = pipeline.run_unified_pipeline(self.TASK)
+        agent.reset_stm.assert_not_called()
+        self.assertFalse(out["context_cleared_before_stage_3"])
+        self.assertIn("still in context", seen[0][0])
+        self.assertNotIn("conversation is cleared", seen[1][1])
+        self.assertNotIn("has been cleared", seen[2][1])
+
+    def test_files_made_before_stage_3_are_removed(self):
+        pipeline, agent = self._pipeline()
+        agent.accepted_plan = None
+        env = pipeline.env
+        env.work_dir = "/workspace"
+        listings = iter(["/workspace/DDL.csv\n/workspace/db/x.sqlite\n",
+                         "/workspace/DDL.csv\n/workspace/db/x.sqlite\n/workspace/q.sql\n/workspace/my file.py\n"])
+        commands = []
+        def _exec(cmd):
+            commands.append(cmd)
+            return next(listings) if cmd.startswith("find ") else ""
+        env.controller.execute_command.side_effect = _exec
+        pipeline.run_unified_pipeline(self.TASK)
+        rm = [c for c in commands if c.startswith("rm -f -- ")]
+        self.assertEqual(rm, ["rm -f -- '/workspace/my file.py' /workspace/q.sql"])
+
+    def test_legacy_pipeline_does_not_clear_again_before_stage_3(self):
+        pipeline, _ = self._pipeline(use_stage2=True)
+        self.assertFalse(pipeline.clear_before_solve)
+
     def test_unified_run_skips_stage_2_and_keeps_the_context(self):
-        pipeline, agent = self._pipeline(use_plan=False)
+        pipeline, agent = self._pipeline(use_plan=False, clear_before_solve=False)
         pipeline.run_stage_2 = MagicMock(side_effect=AssertionError("Stage 2 must not run"))
         out = pipeline.run_unified_pipeline(self.TASK)
         agent.reset_stm.assert_not_called()
