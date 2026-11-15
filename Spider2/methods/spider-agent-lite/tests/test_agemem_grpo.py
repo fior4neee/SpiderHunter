@@ -1774,6 +1774,37 @@ class TestStage3ResultReminder(unittest.TestCase):
         self.assertFalse(done)
         self.assertEqual(len(seen), 5)               # 3 budget steps + 2 extra
 
+    def test_budget_running_out_without_file_warns_then_grants_two_steps(self):
+        a, env, mnt, seen = self._agent(["x"] * 6 + ["W", "T"], max_steps=6)
+        done, _ = a.run()
+        self.assertTrue(done)
+        self.assertEqual(len(seen), 8)                               # 6 budget steps + 2 extra
+        self.assertIn("3 steps are left", seen[3])                   # before the 4th of 6 steps
+        self.assertEqual(sum("steps are left" in str(o) for o in seen), 1)
+        self.assertIn("steps of this stage are used up", seen[6])
+        self.assertEqual(a.result_reminder_step, 6)                  # extra steps are not penalised
+        self.assertTrue(os.path.exists(os.path.join(mnt, "result.csv")))
+
+    def test_budget_reminder_extra_steps_are_capped(self):
+        a, env, mnt, seen = self._agent(["x"] * 12, max_steps=6)
+        done, _ = a.run()
+        self.assertFalse(done)
+        self.assertEqual(len(seen), 8)
+
+    def test_no_warning_or_extra_steps_when_the_file_exists(self):
+        a, env, mnt, seen = self._agent(["W"] + ["x"] * 9, max_steps=6)
+        done, _ = a.run()
+        self.assertFalse(done)
+        self.assertEqual(len(seen), 6)
+        self.assertFalse(any("result.csv" in str(o) for o in seen))
+        self.assertIsNone(a.result_reminder_step)
+
+    def test_no_budget_reminder_outside_stage_3(self):
+        a, env, mnt, seen = self._agent(["x"] * 9, require=False, max_steps=6)
+        done, _ = a.run()
+        self.assertEqual(len(seen), 6)
+        self.assertFalse(any("result.csv" in str(o) for o in seen))
+
     def test_reminder_only_in_stage_3(self):
         a, env, mnt, seen = self._agent(["T"], require=False)
         done, _ = a.run()

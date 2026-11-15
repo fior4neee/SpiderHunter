@@ -30,6 +30,14 @@ MIN_OBS_CHARS = 2000
 # Stage 3 answer-file check: one reminder if the agent terminates without result.csv
 RESULT_REMINDER = "result.csv was not found in workspace folder, write your answer before terminating"
 RESULT_REMINDER_EXTRA_STEPS = 2
+# ... and the same for an agent that never terminates: a warning when few steps are left,
+# then one reminder with RESULT_REMINDER_EXTRA_STEPS more steps when the budget runs out
+RESULT_WARNING_STEPS_LEFT = 3
+RESULT_WARNING = ("{left} steps are left in this stage and result.csv does not exist yet. Write your "
+                  "best current answer to result.csv now; you can still improve it afterwards.")
+RESULT_BUDGET_REMINDER = ("The steps of this stage are used up and result.csv was not found in the workspace "
+                          "folder. You have {extra} more steps: write your best current answer to result.csv "
+                          "now, then Terminate.")
 
 # Stage 3 answer check: when the agent terminates, result.csv is checked by rules and the
 # agent gets up to MAX_RESULT_REVISIONS chances to fix what was found
@@ -436,7 +444,27 @@ class PromptAgent:
         memory_action_types = (Add_memory, Update_memory, Delete_memory, Retrieve_memory, Summary_context, Filter_context)
 
         step_limit = self.max_steps
-        while not done and step_idx < step_limit:
+        warned_low_budget = False
+        while not done:
+            needs_result = (getattr(self, "require_result_file", False)
+                            and getattr(self, "result_reminder_step", None) is None)
+            if step_idx >= step_limit:
+                # Budget used up. In Stage 3, an agent that is still working and has left no
+                # answer file gets one reminder and a few more steps (not counted towards
+                # the Stage 3 step penalty), like one that terminates without the file.
+                if not (needs_result and not self._result_file_exists()):
+                    break
+                self.result_reminder_step = len(self.observations)
+                step_limit = step_idx + RESULT_REMINDER_EXTRA_STEPS
+                obs = f"{obs}\n\n{RESULT_BUDGET_REMINDER.format(extra=RESULT_REMINDER_EXTRA_STEPS)}"
+                logger.info("Step budget used up without result.csv: reminding the agent once "
+                            "(%d extra step(s) allowed)", RESULT_REMINDER_EXTRA_STEPS)
+            elif (needs_result and not warned_low_budget and step_idx > 0
+                    and step_limit - step_idx == RESULT_WARNING_STEPS_LEFT):
+                warned_low_budget = True
+                if not self._result_file_exists():
+                    obs = f"{obs}\n\n{RESULT_WARNING.format(left=RESULT_WARNING_STEPS_LEFT)}"
+                    logger.info("%d steps left without result.csv: warning the agent", RESULT_WARNING_STEPS_LEFT)
             if on_step:
                 on_step(step_idx, step_limit)
             _, action = self.predict(obs)
