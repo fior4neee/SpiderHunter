@@ -1117,10 +1117,10 @@ class TestStage3StepPenalty(unittest.TestCase):
         self.assertEqual(bd["N_stage3"], 10)
 
     def test_stage3_at_threshold_is_not_penalised(self):
-        self.assertEqual(self._penalty(5, 5, 15)[0], 0.0)
+        self.assertEqual(self._penalty(5, 5, 20)[0], 0.0)
 
     def test_stage3_over_threshold_is_penalised(self):
-        self.assertEqual(self._penalty(5, 5, 16)[0], CompositeRewardCalculator().P_rounds)
+        self.assertEqual(self._penalty(5, 5, 21)[0], CompositeRewardCalculator().P_rounds)
 
     def test_short_rollout_no_longer_beats_long_exploration(self):
         # 28 total steps vs 60 total steps, same Stage 3 length: same penalty (none)
@@ -1789,12 +1789,12 @@ class TestStage3ResultReminder(unittest.TestCase):
                     "tau_2": {"trajectory": []},
                     "tau_3": {"trajectory": [dict(step) for _ in range(n3)], "result_reminder_step": reminder}}
         ok = {"exec_acc": 1.0, "success": True}
-        _, with_reminder = rc.calculate_reward(traj(17, 15), ok)    # 15 steps + 2 after the reminder
-        self.assertEqual(with_reminder["N_stage3"], 15)
+        _, with_reminder = rc.calculate_reward(traj(22, 20), ok)    # 20 steps + 2 after the reminder
+        self.assertEqual(with_reminder["N_stage3"], 20)
         self.assertEqual(with_reminder["p_penalty"], 0.0)
         self.assertTrue(with_reminder["result_reminder_fired"])
-        _, without = rc.calculate_reward(traj(17, None), ok)
-        self.assertEqual(without["N_stage3"], 17)
+        _, without = rc.calculate_reward(traj(22, None), ok)
+        self.assertEqual(without["N_stage3"], 22)
         self.assertEqual(without["p_penalty"], rc.P_rounds)
 
 

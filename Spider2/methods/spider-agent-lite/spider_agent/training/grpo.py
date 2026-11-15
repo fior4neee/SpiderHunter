@@ -27,7 +27,7 @@ class CompositeRewardCalculator:
     before that point. Managing the context is otherwise neither rewarded nor penalised.
 
     N_stage3 counts Stage 3 (task execution) steps only; Stages 1 and 2 are not
-    penalised for length. N_max defaults to 15.
+    penalised for length. N_max defaults to 20.
     T_memory is the size (in estimated tokens) of the text this rollout stored to
     long-term memory; reading large files or long transcripts is not penalised.
     """
@@ -43,7 +43,7 @@ class CompositeRewardCalculator:
         P_rounds: float = -0.3,
         P_overflow: float = -0.2,
         P_truncation: float = -0.1,
-        N_max: int = 15,
+        N_max: int = 20,
         T_max: int = 16000,
         T_max_memory: int = 2000,
         w_storage: float = 0.0,
