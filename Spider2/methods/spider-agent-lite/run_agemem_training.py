@@ -167,6 +167,31 @@ def latest_adapter_in(run_dir):
     return best[1] if best else None
 
 
+def expand_rounds(tasks, rounds: int = 1, eval_round: bool = False):
+    """Repeat the task list for ``rounds`` training rounds, plus one untrained round at the
+    end with ``eval_round``. Each copy carries ``_round`` (1-based) and ``_train``. With a
+    single round and no evaluation round the list is returned unchanged."""
+    rounds = max(1, int(rounds or 1))
+    if rounds == 1 and not eval_round:
+        return list(tasks)
+    out = []
+    total = rounds + (1 if eval_round else 0)
+    for r in range(1, total + 1):
+        for t in tasks:
+            c = dict(t)
+            c["_round"] = r
+            c["_train"] = r <= rounds
+            out.append(c)
+    return out
+
+
+def round_output_dir(output_dir: str, task) -> str:
+    """Folder for one task's results: output_dir itself, or output_dir/round<r> when the
+    task list was repeated (see expand_rounds), so rounds do not overwrite each other."""
+    r = task.get("_round") if isinstance(task, dict) else None
+    return os.path.join(output_dir, f"round{r}") if r else output_dir
+
+
 def all_rollouts_correct(eval_results) -> bool:
     """True when every rollout matched the gold answer (exec_acc == 1 for all)."""
     results = [e for e in eval_results if e is not None]
@@ -1060,6 +1085,7 @@ def run_grpo_training_loop(
     adv_norm: str = "none",
     dual_clip_c: float = 0.0,
     step_offset: int = 0,
+    freeze_memory: bool = False,
 ):
     s1_steps = max_stage1_steps if max_stage1_steps is not None else 30
     s2_steps = max_stage2_steps if max_stage2_steps is not None else 30
@@ -1154,9 +1180,16 @@ def run_grpo_training_loop(
     for task_idx in task_bar:
         task = tasks[task_idx]
         instance_id = task.get("instance_id", f"task_{task_idx}")
-        task_bar.set_postfix_str(instance_id)
+        task_round = task.get("_round")
+        task_out_dir = round_output_dir(output_dir, task)
+        os.makedirs(task_out_dir, exist_ok=True)
+        run_key = f"{instance_id}@round{task_round}" if task_round else instance_id
+        task_bar.set_postfix_str(run_key)
         logger.info(f"\n{'='*60}")
-        logger.info(f"Task [{task_idx+1}/{len(tasks)}] ID [{instance_id}]: {task.get('question', '')[:60]}...")
+        logger.info(f"Task [{task_idx+1}/{len(tasks)}] ID [{instance_id}]"
+                    + (f" round {task_round}" + ("" if task.get("_train", True) else " (evaluation, no training)")
+                       if task_round else "")
+                    + f": {task.get('question', '')[:60]}...")
         logger.info(f"{'='*60}")
 
         # Mid-run health check
@@ -1189,9 +1222,9 @@ def run_grpo_training_loop(
                 executor.submit(
                     _run_single_rollout,
                     k, num_rollouts_K, task, instance_id,
-                    source_data_dir, output_dir, current_vllm_model,
+                    source_data_dir, task_out_dir, current_vllm_model,
                     s1_steps, s2_steps, s3_steps,
-                    initial_memory_store, memory_store_file, gold_dir,
+                    initial_memory_store, None if freeze_memory else memory_store_file, gold_dir,
                     task_distractors, _progress_callback, temperature,
                     use_stage2, use_plan, plan_steps, check_result, clear_before_solve,
                 ): k
@@ -1242,7 +1275,10 @@ def run_grpo_training_loop(
         # === GRPO Weight Training Phase ===
         train_result = None
         train_skip_reason = None
-        if group_skipped:
+        if not task.get("_train", True):
+            train_skip_reason = "evaluation round"
+            logger.info(f"Evaluation round: no GRPO update for {instance_id}")
+        elif group_skipped:
             train_skip_reason = "no reward variance"
         elif not train_on_all_failed and all_rollouts_failed(eval_results):
             # Every rollout missed the gold answer: the only contrast left is style
@@ -1302,7 +1338,7 @@ def run_grpo_training_loop(
             )
 
             if experience_buffer:
-                exp_path = os.path.join(output_dir, f"{instance_id}_experience_buffer.json")
+                exp_path = os.path.join(task_out_dir, f"{instance_id}_experience_buffer.json")
                 with open(exp_path, "w", encoding="utf-8") as f:
                     json.dump(experience_buffer, f)
 
@@ -1336,7 +1372,8 @@ def run_grpo_training_loop(
 
                 train_succeeded = train_result and not train_result.get("error")
                 if train_succeeded and server_manager:
-                    step_name = f"step_{training_stats['global_step'] + 1}_{instance_id}"
+                    step_name = (f"step_{training_stats['global_step'] + 1}_{instance_id}"
+                                 + (f"_round{task_round}" if task_round else ""))
                     handoff_ok = False
                     failed_adapter_to_unload = None
                     superseded_adapter = None
@@ -1397,9 +1434,10 @@ def run_grpo_training_loop(
         detail_bar.set_description_str(f"R{num_rollouts_K}/{num_rollouts_K} | done")
 
         # Save trajectory results
-        out_path = os.path.join(output_dir, f"{instance_id}_agemem_grpo.json")
+        out_path = os.path.join(task_out_dir, f"{instance_id}_agemem_grpo.json")
         summary_log = {
             "instance_id": instance_id,
+            "round": task_round,
             "question": task.get("question", ""),
             "num_rollouts_K": num_rollouts_K,
             "rollout_rewards": task_rewards,
@@ -1414,8 +1452,8 @@ def run_grpo_training_loop(
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(summary_log, f, indent=2)
 
-        training_stats["completed_tasks"].append(instance_id)
-        training_stats["task_rewards"][instance_id] = task_rewards
+        training_stats["completed_tasks"].append(run_key)
+        training_stats["task_rewards"][run_key] = task_rewards
         training_stats["global_step"] += 1
 
         checkpoint_data = {
@@ -1427,7 +1465,7 @@ def run_grpo_training_loop(
         with open(checkpoint_file, "w", encoding="utf-8") as f:
             json.dump(checkpoint_data, f, indent=2)
 
-        if all_accumulated_memories:
+        if all_accumulated_memories and not freeze_memory:
             unique_mems = {}
             for m in all_accumulated_memories:
                 unique_mems[m.get("memory_id", str(len(unique_mems)))] = m
@@ -1508,6 +1546,15 @@ def main():
                         help="Step budget of the plan stage.")
     parser.add_argument("--no_result_check", action="store_true", default=False,
                         help="Do not check result.csv by rules when the agent terminates.")
+    parser.add_argument("--rounds", type=int, default=1,
+                        help="Train on the selected tasks this many times in a row (results "
+                             "go to round1/, round2/, ... in the run folder)")
+    parser.add_argument("--eval_round", action="store_true", default=False,
+                        help="After the training rounds, run the tasks once more without "
+                             "training, to measure the final adapter")
+    parser.add_argument("--freeze_memory", action="store_true", default=False,
+                        help="Every rollout starts from --initial_memory_store (empty if not "
+                             "given) and new memories are not carried to later tasks or rounds")
     parser.add_argument("--keep_rollout_inputs", action="store_true", default=False,
                         help="Keep the database copies in each rollout's output folder "
                              "(by default they are deleted after the rollout is scored)")
@@ -1674,6 +1721,19 @@ def main():
     if args.max_tasks and args.max_tasks > 0:
         tasks = tasks[:args.max_tasks]
 
+    if args.rounds > 1 or args.eval_round:
+        if args.continue_from or args.skip_done_in:
+            parser.error("--rounds / --eval_round cannot be combined with --continue_from or "
+                         "--skip_done_in; resume with --resume_adapter instead")
+        logger.info(f"Rounds: {args.rounds} training round(s)"
+                    + (" + 1 evaluation round" if args.eval_round else "")
+                    + f" over {len(tasks)} task(s): {[t.get('instance_id') for t in tasks]}")
+        tasks = expand_rounds(tasks, args.rounds, args.eval_round)
+    if args.freeze_memory:
+        logger.info("Memory frozen: every rollout starts from "
+                    + (args.initial_memory_store or "an empty store")
+                    + "; new memories are not carried over")
+
     root_output_dir = args.output_dir
     date_str = datetime.now().strftime("%Y%m%d_%H%M")
     if args.full_training:
@@ -1686,6 +1746,8 @@ def main():
         setting_tag = f"subset_{args.max_tasks}tasks"
     else:
         setting_tag = "subset"
+    if args.rounds > 1 or args.eval_round:
+        setting_tag += f"_{args.rounds}rounds" + ("_eval" if args.eval_round else "")
     run_folder_name = f"{date_str}_{setting_tag}_agemem_training_results"
     run_output_dir = os.path.join(root_output_dir, run_folder_name)
 
@@ -1772,6 +1834,7 @@ def main():
         train_on_all_failed=args.train_on_all_failed,
         train_on_all_correct=args.train_on_all_correct,
         step_offset=step_offset,
+        freeze_memory=args.freeze_memory,
         adv_norm=args.adv_norm,
         dual_clip_c=args.dual_clip_c,
         base_model_name=base_model_name,

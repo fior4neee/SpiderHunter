@@ -3145,5 +3145,32 @@ class TestRolloutInputCleanup(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class TestTrainingRounds(unittest.TestCase):
+    """--rounds / --eval_round repeat the task list; each round writes to its own folder."""
+
+    def test_single_round_is_unchanged(self):
+        import run_agemem_training as r
+        tasks = [{"instance_id": "a"}, {"instance_id": "b"}]
+        out = r.expand_rounds(tasks, 1, False)
+        self.assertEqual(out, tasks)
+        self.assertNotIn("_round", out[0])
+        self.assertEqual(r.round_output_dir("/x", out[0]), "/x")
+
+    def test_rounds_then_eval_round(self):
+        import run_agemem_training as r
+        tasks = [{"instance_id": "a"}, {"instance_id": "b"}]
+        out = r.expand_rounds(tasks, 3, True)
+        self.assertEqual([t["instance_id"] for t in out], ["a", "b"] * 4)
+        self.assertEqual([t["_round"] for t in out], [1, 1, 2, 2, 3, 3, 4, 4])
+        self.assertEqual([t["_train"] for t in out], [True] * 6 + [False] * 2)
+        self.assertNotIn("_round", tasks[0])                       # input not modified
+        self.assertEqual(r.round_output_dir("/x", out[5]), os.path.join("/x", "round3"))
+
+    def test_eval_round_alone(self):
+        import run_agemem_training as r
+        out = r.expand_rounds([{"instance_id": "a"}], 1, True)
+        self.assertEqual([(t["_round"], t["_train"]) for t in out], [(1, True), (2, False)])
+
+
 if __name__ == "__main__":
     unittest.main()
