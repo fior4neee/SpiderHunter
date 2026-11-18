@@ -63,14 +63,31 @@ A second implication concerns the split. Most tasks are decided by their difficu
 
 ## 5.5 Limitations
 
-- **Single model and scale.** All experiments use one model, Qwen3.8-27B, in 4-bit quantisation with a rank-16 adapter. The conclusions may not hold for smaller models, for which the scaffold might provide more useful guidance, or for larger training budgets.
-- **No ablation of components.** The agent combines staged rollouts, long-term memory, context tools, plan validation and result checks. They were evaluated together, so the contribution of each is not known, and the explanations in Section 5.1 remain untested.
-- **Iteration 2 not evaluated on the test set.** The redesigned agent was assessed only through its training rollouts and the repeated-training experiment on training tasks.
-- **Limited training.** The first iteration was trained for one pass over 269 tasks and the second for 35 tasks; the repeated-training experiment covers five tasks. Each run was carried out once, so variance across runs is unknown.
-- **Size of the test split.** The test split comprises 71 tasks from BigQuery and SQLite databases. Snowflake tasks were excluded, and the split is too small to detect differences of a few points (Section 4.7).
-- **Sampling settings.** Training rollouts were sampled at temperature 0.9 and test attempts at 0.7, and the sampling and training models were quantised differently.
-- **Reward design.** The memory reward is computed by pattern matching against the gold query, and the weights of the reward terms were set by design, not tuned.
-- **Compute.** The scale of the experiments was set by the available hardware: two 48 GB GPUs, one for sampling and one for training. Larger groups, longer training and full-precision training were not feasible.
+Section 4.7 lists the threats to the validity of the measurements themselves. This section states the limitations that bound what the study as a whole can conclude.
+
+**Scope of the conclusions.**
+
+- **One model.** All experiments use Qwen3.8-27B, quantised to 4 bits, with a rank-16 adapter. The conclusions may not hold for smaller models, for which the scaffold might supply guidance the model lacks, or for larger models and adapters.
+- **One benchmark subset.** The evaluation covers 71 Spider 2.0-Lite tasks on BigQuery and SQLite databases. Snowflake tasks and Spider 2.0-Snow were excluded, and the full Spider 2.0 setting, with its broader workflows, was not studied. With 71 tasks, differences of a few points cannot be detected (Section 4.7), so the study can exclude large effects of the method but not small ones.
+- **Database-disjoint evaluation only.** The split was chosen so that no test database occurs in training. This is the appropriate test of generalisation, but it is also the setting least favourable to long-term memory, whose most direct use is to retain knowledge of databases that recur (Section 5.1). The study does not show whether memory helps when the same databases are queried repeatedly.
+
+**Design of the evaluated agent.**
+
+- **Only the first iteration was evaluated on the test set.** The test-set comparison of Section 4.1 concerns the first iteration. The second iteration, which removes the problems identified in Sections 4.3 and 5.1, was assessed only through its training rollouts and the repeated-training experiment on training tasks.
+- **The first iteration did not test its own design cleanly.** Its Stage 2 was intended for context control, but its action space was not restricted, and the agent solved the task there in most attempts (Section 4.3). The evaluated agent is therefore a test of the scaffold as implemented, not of the AgeMem curriculum as specified.
+- **No ablation.** Staged rollouts, long-term memory, context tools, plan validation and result checks were evaluated together. The contribution of each component is unknown, and the explanations of Sections 5.1 and 5.3 rest on trajectory statistics, not on controlled comparisons.
+
+**Training.**
+
+- **Limited training and single runs.** The first iteration was trained for one pass over 269 tasks, the second on 35 tasks, and the repeated-training experiment on five tasks. Each was run once, so the variance across runs is unknown, and the repeated-training result rests on 40 rollouts per round.
+- **Few configurations.** Two learning rates ($10^{-5}$ and $3 \times 10^{-5}$), one adapter rank, one group size ($K = 8$) and one set of reward weights were used. No hyperparameter search was possible, and a configuration under which training helps cannot be ruled out.
+- **Sampling and training on different models.** Rollouts were sampled from an INT4 model at temperature 0.9 and gradients computed on an NF4 model, whereas test attempts were sampled at temperature 0.7. The discrepancy between the two quantised models was of the same order as the changes training produced (Section 5.2).
+- **Compute.** The scale of the experiments was set by the available hardware: two 48 GB GPUs, one for sampling and one for training. Larger groups, longer training and full-precision training were not feasible, and steps with very long contexts were lost to memory limits in the second iteration.
+
+**Reward and analysis.**
+
+- **Reward design.** The task reward is binary and the memory reward is computed by pattern matching against the schema elements of the gold query, which omits short and keyword-like identifiers and, for tasks without a gold query, depends on the group's correct rollouts. The weights of the reward terms were set by design and not tuned.
+- **Partly unrecomputed analyses.** Some figures of the analysis of the first iteration (Section 4.3) are taken from earlier analyses and are marked as such; they have not been recomputed from the saved data.
 
 ## 5.6 Future Work
 
