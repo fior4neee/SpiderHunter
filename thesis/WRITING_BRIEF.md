@@ -1,6 +1,6 @@
 # Brief for the thesis-writing assistant
 
-You are helping me write my master's thesis, **"Towards Neurosymbolic AI Agents for Complex Text-to-SQL Tasks"**. Your only job in this conversation is the thesis text: drafting, revising, checking claims against the code and data, and keeping the chapters consistent. Do not start training runs, change the training code, or commit anything unless I ask.
+You are helping me write my master's thesis, **"Developing AI Agents for Complex Text-to-SQL Tasks"** (renamed from "Towards Neurosymbolic AI Agents for Complex Text-to-SQL Tasks"; do not describe the method as neurosymbolic, call the plan validation and result check "rule-based checks"). Your only job in this conversation is the thesis text: drafting, revising, checking claims against the code and data, and keeping the chapters consistent. Do not start training runs, change the training code, or commit anything unless I ask.
 
 ## Start here
 

@@ -3,7 +3,7 @@
 <!-- Draft. Interpretations are marked as such where no experiment isolates the cause.
      [CITE] = reference needed; [VERIFY] = confirm before submission. -->
 
-The results of Chapter 4 answer the research question in the negative for the setting studied: neither the memory scaffold nor GRPO training improved the accuracy of Qwen3.8-27B on held-out Spider 2.0-Lite tasks, and the unmodified Spider-Agent with the same model scored highest. This chapter discusses why. Section 5.1 considers why the plain agent was not outperformed, Section 5.2 why reinforcement learning did not improve the agent, and Section 5.3 the role of the memory and of the symbolic checks. Section 5.4 draws implications for the evaluation of agent methods on Spider 2.0. Section 5.5 states the limitations of the study and Section 5.6 outlines future work.
+The results of Chapter 4 answer the research question in the negative for the setting studied: neither the memory scaffold nor GRPO training improved the accuracy of Qwen3.8-27B on held-out Spider 2.0-Lite tasks, and the unmodified Spider-Agent with the same model scored highest. This chapter discusses why. Section 5.1 considers why the plain agent was not outperformed, Section 5.2 why reinforcement learning did not improve the agent, and Section 5.3 the role of the memory and of the symbolic checks. Section 5.4 compares the approach with the methods that lead the Spider 2.0-Lite leaderboard, and Section 5.5 draws implications for the evaluation of agent methods on Spider 2.0. Section 5.6 states the limitations of the study and Section 5.7 outlines future work.
 
 ## 5.1 Why the Plain Agent Scores Highest
 
@@ -35,7 +35,25 @@ Taken together, these observations indicate that the scaffold of the first itera
 
 ## 5.2 Why Reinforcement Learning Did Not Improve the Agent
 
-Training changed the policy, but not its accuracy. In the first iteration the divergence from the base model rose from about 0.007 to 0.017 nats per token over the run without an upward trend in the rollout success rate (Table 4.4), and the test-set accuracy of the trained adapter was within 0.7 points of the base model. In the repeated-training experiment the adapter moved by a comparable amount, yet accuracy on the five training tasks themselves fell from 67.5% to 57.5% (Section 4.5). The second result is the more informative: it rules out insufficient transfer to unseen databases as the sole explanation, since the procedure did not improve the agent even on the tasks it was trained on. Four factors are likely to contribute.
+Training changed the policy, but not its accuracy. In the first iteration the divergence from the base model rose from about 0.007 to 0.017 nats per token over the run without an upward trend in the rollout success rate (Table 4.4), and the test-set accuracy of the trained adapter was within 0.7 points of the base model. In the repeated-training experiment the adapter moved by a comparable amount, yet accuracy on the five training tasks themselves fell from 67.5% to 57.5% (Section 4.5). The second result is the more informative: it rules out insufficient transfer to unseen databases as the sole explanation, since the procedure did not improve the agent even on the tasks it was trained on.
+
+**What changed in the policy.** A divergence of 0.01 to 0.03 nats per token, accumulated over responses of tens to hundreds of tokens, is large enough to change the agent's output, and Table 5.2 shows that it did. The change, however, concerned how much the agent wrote rather than what it did. Between round 1 and round 4 of the repeated-training experiment the mean length of the agent's reasoning text per step rose by 54% (from 236 to 363 characters), almost entirely on local169 and local170, whose reasoning text roughly doubled, while the median response length did not change. The mix of actions was unchanged: the agent ran about 10 to 11 SQL queries per Stage 3 attempt in both rounds and directed about 5% of its actions to memory and context tools in every round. The decline in accuracy therefore cannot be explained by memory actions displacing solving steps. Training lengthened a subset of responses without changing the agent's strategy for solving the task.
+
+**Table 5.2.** Behaviour on the four trained tasks of the repeated-training experiment (32 rollouts per round; bq230, which was never trained, is excluded).
+
+| | Round 1 | Round 4 |
+|---|---|---|
+| Correct rollouts | 19 | 15 |
+| Mean reasoning text per step (characters) | 236 | 363 |
+| Median response per step (characters) | 275 | 271 |
+| SQL queries per rollout in Stage 3 | 10.4 | 10.8 |
+| Memory and context actions (share of all actions) | 4.5% | 4.6% |
+| Mean Stage 3 steps | 16.0 | 17.2 |
+| Plans accepted | 30 | 25 |
+
+**Size of the decline.** The fall from 19 to 15 correct rollouts out of 32 is about one standard deviation of the difference between two independent samples of this size, so it is consistent with sampling noise. The smaller shifts in Table 5.2 (longer Stage 3, fewer accepted plans) are of the same order. The experiment thus shows the absence of an improvement on the training tasks, not a harmful effect of training.
+
+Four factors are likely to contribute to the absence of improvement.
 
 **Credit assignment over long trajectories.** A rollout comprises up to 30, 5 and 20 steps in its three stages, each step a response of up to several thousand tokens, and receives a single terminal reward. The group-relative advantage is assigned to every trained step of the rollout alike. A correct rollout typically contains exploratory and erroneous steps, and an incorrect one typically contains correct steps; with eight rollouts per task, the advantage cannot distinguish them. GRPO has been effective where a response is a single, coherent derivation [CITE: DeepSeekMath; DeepSeek-R1], and the agentic setting departs from this considerably.
 
@@ -53,15 +71,23 @@ Each of these factors is a known difficulty of reinforcement learning for LLM ag
 
 The content of the memory also departed from the design. Iteration 1 asked for procedural knowledge that transfers across databases, but most stored entries were database-specific facts (Section 4.3). With the question withheld, the agent had no basis on which to decide which procedures would be needed, and recorded what it observed instead. Iteration 2 accepted this and asked for database-specific facts relevant to the question, which makes the memory consequential within a task (Section 3.7.1) but forgoes transfer across databases.
 
-**Symbolic verification.** The plan validation and the result check were intended to constrain the neural policy with rules grounded in the schema and the data. In the second iteration a plan was accepted in 268 of 280 rollouts with a median of one planning step, and the result check led to a revision in only 6 rollouts (Section 4.4). The checks therefore seldom intervened. This has two readings. The agent may have produced valid plans and well-formed results without assistance, in which case the checks are a safeguard with little effect on accuracy; or the checks may be too permissive to catch the errors that actually occur. The checks test necessary conditions — that tables and columns exist, that filter values have been observed, that a result is non-empty and well-formed — whereas the errors that dominate on Spider 2.0 concern the meaning of the data and the computation (Section 2.3), which such rules cannot detect without access to the intended answer. Neither component was ablated, so their effect on accuracy is not known. The neurosymbolic element of the method, as implemented here, is therefore best understood as a set of guards against a class of structural errors, not as a mechanism that improves reasoning.
+**Symbolic verification.** The plan validation and the result check were intended to constrain the neural policy with rules grounded in the schema and the data. In the second iteration a plan was accepted in 268 of 280 rollouts with a median of one planning step, and the result check led to a revision in only 6 rollouts (Section 4.4). The checks therefore seldom intervened. This has two readings. The agent may have produced valid plans and well-formed results without assistance, in which case the checks are a safeguard with little effect on accuracy; or the checks may be too permissive to catch the errors that actually occur. The checks test necessary conditions — that tables and columns exist, that filter values have been observed, that a result is non-empty and well-formed — whereas the errors that dominate on Spider 2.0 concern the meaning of the data and the computation (Section 2.3), which such rules cannot detect without access to the intended answer. Neither component was ablated, so their effect on accuracy is not known. The rule-based checks, as implemented here, are therefore best understood as a set of guards against a class of structural errors, not as a mechanism that improves reasoning.
 
-## 5.4 Implications for Evaluating Agents on Spider 2.0
+## 5.4 Comparison with Leading Methods on Spider 2.0
+
+The methods that currently lead the Spider 2.0-Lite leaderboard reach reported accuracies of roughly 65% to 76% [CITE: leaderboard] [VERIFY: entries and figures at the time of submission]. They differ from SpiderHunter in two respects. First, they use large proprietary or frontier models. Second, they invest computation at inference time rather than in training: none of the documented leading systems trains the agent with reinforcement learning or maintains a learned long-term memory [VERIFY].
+
+ReFoRCE [CITE] is a representative, published example. It compresses the schema by grouping tables with similar names, links the question to the relevant tables and columns with the model's assistance, and explores the columns iteratively before writing the query. It then generates several candidate queries in parallel, selects the answer by majority vote over their execution results, and refines candidates whose results are empty by rewriting them as a sequence of common table expressions. Successive versions of the method raised its reported Spider 2.0-Lite accuracy from 24.5% to 36.6% [CITE: ReFoRCE, arXiv 2502.00675].
+
+The results of this thesis are consistent with the emphasis of these methods. For each system in Table 4.1, pass@4 exceeds pass@1 by 17 to 18 points: with Qwen3.8-27B, the plain agent finds a correct answer in at least one of four attempts on 63.4% of the test tasks but in only 45.4% of individual attempts. The model is therefore often capable of producing the correct answer but does not do so reliably. Methods that sample several candidates and select among them by execution address this gap directly, without changing the model. GRPO also exploits the difference between successful and unsuccessful attempts, but it must turn that difference into a change of weights, which, as Section 5.2 shows, did not succeed at the scale studied. Selection at inference time is a more direct use of the same variance and is the more promising direction for an open model of this size (Section 5.7).
+
+## 5.5 Implications for Evaluating Agents on Spider 2.0
 
 The results have a methodological implication beyond the method studied. Accuracy on Spider 2.0 has risen substantially since the benchmark was introduced [CITE: leaderboard], and the base model accounts for most of the difference between the 5.3% reported for Qwen2.5-Coder and the 45.4% of the plain agent in this study. A method evaluated with a newer model than its baseline will therefore appear to improve accuracy even if it contributes nothing. Claims of improvement on Spider 2.0 should be supported by a comparison with the unmodified agent using the same model, number of attempts, sampling settings and grader, as in Table 4.1, and by paired statistics over tasks. With 71 tasks, the confidence interval of a paired difference spans about ±5.6 points (Section 4.7), so differences of a few points, which are typical of the gains reported for agent scaffolds, cannot be established on a split of this size.
 
 A second implication concerns the split. Most tasks are decided by their difficulty rather than by the system: 21 of the 71 test tasks were solved by no system in any attempt and 11 by every system in every attempt (Section 4.1). Differences between systems are therefore determined by about half of the tasks, which further reduces the effective size of the evaluation.
 
-## 5.5 Limitations
+## 5.6 Limitations
 
 Section 4.7 lists the threats to the validity of the measurements themselves. This section states the limitations that bound what the study as a whole can conclude.
 
@@ -89,7 +115,9 @@ Section 4.7 lists the threats to the validity of the measurements themselves. Th
 - **Reward design.** The task reward is binary and the memory reward is computed by pattern matching against the schema elements of the gold query, which omits short and keyword-like identifiers and, for tasks without a gold query, depends on the group's correct rollouts. The weights of the reward terms were set by design and not tuned.
 - **Partly unrecomputed analyses.** Some figures of the analysis of the first iteration (Section 4.3) are taken from earlier analyses and are marked as such; they have not been recomputed from the saved data.
 
-## 5.6 Future Work
+## 5.7 Future Work
+
+**Selection among candidates at inference time.** The gap between pass@1 and pass@4 (Section 5.4) suggests that sampling several attempts and choosing among them by agreement of their execution results, as the leading methods do, could raise accuracy without any training. Applying such selection to both the plain agent and the SpiderHunter agent, with the same model, would show how much of the gap can be closed this way and whether the memory or the symbolic checks improve the selection.
 
 **Ablations with the same model.** The most immediate step is to evaluate each component separately against the plain agent with the same model: the agent with the question visible in exploration but without memory, with memory but without stages, and with the plan validation and result checks added to the plain agent alone. This would identify whether any component helps, and would test the explanations of Section 5.1. The second iteration should also be evaluated on the test split without training.
 
