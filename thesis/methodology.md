@@ -123,9 +123,9 @@ The question $q$ is visible in all stages.
 
 In addition to the reminder of Section 3.2.1, the agent is warned when three steps remain and no `result.csv` exists, and receives two additional steps if the budget is exhausted without the file.
 
-### 3.7.2 Symbolic verification components
+### 3.7.2 Rule-based checks
 
-Two rule-based checks constrain the neural policy. Neither has access to the gold answer.
+Two rule-based checks constrain the policy. Neither has access to the gold answer. Together they place symbolic verification inside the agent's loop, in the sense described in Section 2.6: a rule-based component checks what the policy produces and returns the violations it finds, and the policy decides how to revise.
 
 **Plan validation.** A submitted plan is accepted only if (i) all required fields are present, and join keys are given when more than one table is listed; (ii) every table, join key and filter column exists in the task's schema; and (iii) every string-valued filter literal has appeared verbatim in an observation during the rollout. The third condition forces the agent to ground filter values in the data instead of guessing their spelling or format. A rejected plan is returned with the list of violations.
 
@@ -173,20 +173,20 @@ Gradient accumulation was 16 steps for the first 20 tasks and 4 thereafter (3 an
 | Context entering Stage 3 | retained from Stage 2 | cleared; created files removed |
 | Step budgets (S1 / S2 / S3) | 30 / 30 / 30 | 30 / 5 / 20 |
 | Reward terms | task, context, memory (judge, maintenance, relevance) | task, memory (per-step relevance) |
-| Symbolic checks | none | plan validation, result check |
+| Rule-based checks | none | plan validation, result check |
 | Steps per update | 32: final steps, memory and context actions | 48: solve 32, plan 8, memory 8 |
 | Training data | 269 tasks, one pass | 35 tasks, one pass |
 
 ## 3.8 Data and Evaluation Protocol
 
-**Dataset.** Experiments use Spider 2.0-Lite [CITE], which contains 547 tasks over BigQuery, Snowflake and SQLite databases. Tasks are split by database, so that no database in the test set occurs in training (435 training and 112 test tasks). This prevents schema knowledge from leaking to the test set through either the adapter weights or the persistent memory bank. Snowflake tasks are excluded, leaving 269 training tasks and 71 test tasks.
+**Dataset.** Experiments use Spider 2.0-Lite [CITE], which contains 547 tasks over BigQuery, Snowflake and SQLite databases. Tasks are split by database, so that no database in the test set occurs in training (435 training and 112 test tasks). This prevents schema knowledge from leaking to the test set through either the adapter weights or the persistent memory bank. Snowflake tasks are excluded, leaving 269 training tasks and 71 test tasks. The Snowflake databases are available only through a shared evaluation account provided by the benchmark's authors. Access to this account was obtained at the start of the study, and queries executed normally on 16 September 2026. From 24 September 2026 every query was rejected with the message that the account was suspended for lack of a payment method, and the same error was still returned on 12 October 2026. Neither a new registration nor contact with the maintainers restored access, and the benchmark's repository had earlier reported suspensions of this account [CITE: Spider 2.0 repository, news entry of 12 August 2026]. Snowflake tasks were therefore excluded from 30 September 2026 onwards.
 
 | Split | Tasks | Easy | Medium | Hard | BigQuery | SQLite |
 |---|---|---|---|---|---|---|
 | Train | 269 | 60 | 120 | 89 | 161 | 108 |
 | Test | 71 | 16 | 24 | 31 | 44 | 27 |
 
-Difficulty labels are those distributed with the benchmark's task file.
+The released task file of Spider 2.0-Lite does not include difficulty labels. They were assigned in this thesis with the criterion of the Spider 2.0 paper (Section 2.1): the gold query is split on whitespace, and fewer than 80 tokens is easy, 80 to 159 medium, and 160 or more hard. Of the 340 non-Snowflake tasks, 166 have a public gold query, and their labels follow this criterion exactly [VERIFY: how the remaining 174 tasks, whose gold query is not in the public release, were labelled].
 
 **Metric.** Correctness is determined by the benchmark's execution-based evaluation, which compares `result.csv` with the gold result on the columns designated for each task, with or without regard to row order as the task specifies. Each test task is attempted $K = 4$ times independently at temperature 0.7. We report pass@1, the mean fraction of correct attempts per task, and pass@4, the fraction of tasks with at least one correct attempt.
 
