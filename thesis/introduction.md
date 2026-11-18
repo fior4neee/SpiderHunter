@@ -31,4 +31,4 @@ The principal empirical finding is negative: at the scale studied, neither the m
 
 ## 1.3 Structure of the Thesis
 
-Chapter 2 reviews text-to-SQL benchmarks and methods, the results of existing methods on Spider 2.0, and work on memory for LLM agents and on reinforcement learning for LLMs. Chapter 3 describes the agent, the two iterations of the training method and the evaluation protocol. Chapter 4 presents the results, and Chapter 5 discusses them and outlines future work.
+Chapter 2 reviews text-to-SQL benchmarks and methods, the results of existing methods on Spider 2.0, and work on memory for LLM agents and on reinforcement learning for LLMs. Chapter 3 describes the agent, the two iterations of the training method and the evaluation protocol. Chapter 4 presents the results. Chapter 5 discusses them, states the limitations of the study and outlines future work, and Chapter 6 concludes.

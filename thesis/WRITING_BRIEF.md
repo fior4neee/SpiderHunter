@@ -45,7 +45,7 @@ You are helping me write my master's thesis, **"Towards Neurosymbolic AI Agents 
 ## Open items
 
 - **Repeated-training experiment (done, Results 4.5):** 5 tasks, 3 training rounds at lr 3e-5, then 1 evaluation round, frozen empty memory. KL 0.005–0.026 (adapter moved), success 67.5% → 57.5% (not significant). Further training (full iteration 2 run, mixed-only run) was dropped as a result. Folder: `/data/agemem_training_results/20261117_1916_*_3rounds_eval_agemem_training_results`.
-- **Not yet written:** Abstract, Chapter 5 (Discussion, Limitations, Future Work), Conclusion. The Discussion must address directly that the plain agent with the same model scores highest.
+- **First drafts, to be revised together:** `abstract.md`, `discussion.md` (Chapter 5: Discussion, Limitations, Future Work; 5.1 addresses why the plain agent scores highest), `conclusion.md` (Chapter 6).
 - **Placeholders:** about 35 `[CITE]` and a dozen `[VERIFY]` markers. Do not invent references, figures or quotations. If you cannot confirm something, leave the marker and tell me.
 - **Unconfirmed figures in my notes:** Qwen2.5-Coder on Spider 1.0 (82.2% / 85.1%); the Spider 2.0 paper's error-analysis categories and percentages; current Spider 2.0 leaderboard figures. Results items marked `[FROM NOTES]` are from earlier analyses and have not been recomputed.
 
