@@ -3,7 +3,7 @@
 <!-- Draft. Every number was recomputed from the saved result files and run logs on 17 Nov 2026,
      except where marked [FROM NOTES]. [VERIFY] = confirm before submission. -->
 
-This chapter reports four sets of results: the test-set comparison of the three systems (Section 4.1), the training dynamics of the first iteration (Section 4.2), the analysis of that iteration which motivated the redesign (Section 4.3), and the behaviour of the second iteration during training (Section 4.4). Section 4.5 summarises the findings and Section 4.6 states the threats to validity.
+This chapter reports five sets of results: the test-set comparison of the three systems (Section 4.1), the training dynamics of the first iteration (Section 4.2), the analysis of that iteration which motivated the redesign (Section 4.3), the behaviour of the second iteration during training (Section 4.4), and a repeated-training experiment on a fixed set of tasks (Section 4.5). Section 4.6 summarises the findings and Section 4.7 states the threats to validity.
 
 ## 4.1 Test-Set Comparison
 
@@ -86,19 +86,43 @@ The second iteration was trained on 35 tasks (280 rollouts). It was not evaluate
 
 **Memory reward and success.** The memory reward was slightly higher in successful rollouts (0.65 against 0.59 on average). Within the 17 tasks with mixed outcomes it was higher in the successful rollouts in 9 and lower in 5.
 
-## 4.5 Summary of Findings
+## 4.5 Repeated Training on a Fixed Task Set
+
+Because the second iteration was trained too briefly to move the policy (Section 4.4), its effect under training was tested directly in a smaller experiment. If the training procedure can improve the agent at all, the improvement should appear first on the tasks it is trained on, without any need for transfer to unseen databases.
+
+**Setup.** Five training tasks were selected: local170, local169, local100, bq230 and local007. Starting from the final adapter of the second iteration, the agent was trained on these tasks for three rounds, each round consisting of eight rollouts per task followed by a GRPO update on that task. A fourth round sampled eight rollouts per task with the final adapter and applied no update. To isolate the effect of the weights, the memory bank was frozen and empty at the start of every rollout, so that no stored knowledge carried over between rounds. The learning rate was raised to $3 \times 10^{-5}$ and gradient accumulation set to 4, to obtain larger updates than in Section 4.4. All other settings were those of the second iteration. In each round the rollouts of a task are sampled before that round's update to the task, so round 4 is the only round that reflects all three rounds of training; the comparison is therefore between round 1 and round 4.
+
+**Table 4.5.** Correct rollouts per task and round (out of 8). Rounds 1–3 were followed by a training update on each task with mixed outcomes; round 4 is evaluation only.
+
+| Task | Round 1 | Round 2 | Round 3 | Round 4 |
+|---|---|---|---|---|
+| bq230 | 8 | 8 | 8 | 8 |
+| local007 | 4 | 5 | 3 | 3 |
+| local100 | 3 | 1 | 1 | 0 |
+| local169 | 6 | 8 | 7 | 6 |
+| local170 | 6 | 5 | 5 | 6 |
+| Total (of 40) | 27 (67.5%) | 27 (67.5%) | 24 (60.0%) | 23 (57.5%) |
+| Mean Stage 3 steps | 14.3 | 14.5 | 15.2 | 16.2 |
+
+**Size of the updates.** Eleven updates were applied: bq230 was solved by all rollouts in every round and was never trained, and local169 was not trained in round 2 for the same reason. No step was lost to memory limits, and at most 0.4% of tokens were clipped in any update. Unlike in Section 4.4, the adapter moved away from the base model: the divergence was between 0.005 and 0.026 nats per token in nine of the eleven updates, and was higher in rounds 2 and 3 than in round 1, which is the same range as in the late updates of the first iteration (Table 4.4). Two updates reported larger values (0.42 and 0.13), comparable to the isolated outliers observed in the first iteration.
+
+**Outcome.** Accuracy on the training tasks did not improve. The success rate fell from 67.5% in round 1 to 57.5% in round 4; no task improved, two declined and three were unchanged. The largest decline occurred on local100, which was trained in all three rounds and fell from 3 to 0 correct rollouts. Stage 3 trajectories also became longer. The decline is not statistically significant (two-proportion $z = -0.92$, $p = 0.36$, which overstates the evidence because rollouts of the same task are not independent), and the experiment involves five tasks and a single run. The result therefore does not show that training harms the agent, but it does show that it did not improve the agent even on the tasks it was trained on, although the policy changed to the same extent as in the first iteration.
+
+**Consequence for further training.** A full training run of the second iteration, and a planned run restricted to the 163 training tasks with mixed outcomes, were conditional on this experiment showing improvement on the training tasks. Given its outcome, neither was carried out: an additional estimated 80 to 110 GPU-hours of training would not be expected to produce an improvement that the procedure fails to produce on five tasks seen three times.
+
+## 4.6 Summary of Findings
 
 1. On 71 held-out tasks, a three-stage memory agent built on the base model performs no better than the unmodified Spider-Agent (43.3% against 45.4% pass@1), while using more steps.
 2. Training the first iteration on 269 tasks moved the policy measurably away from the base model but did not change its accuracy (42.6% against 43.3% pass@1; 95% CI of the difference [−6.3, 4.8]).
 3. The first iteration applied the policy gradient mostly to memory actions and terminating responses and rarely to query-writing steps, and its final stage could repeat an answer derived earlier.
 4. The second iteration removes these two properties without loss of success rate: the answer is derived in the final stage from stored memories and a validated plan, and 64% of trained steps are solving steps.
-5. The second iteration was trained too briefly to move the policy, so whether the corrected design benefits from training remains open.
+5. The second iteration's training run was too short to move the policy. When the policy was moved by repeated training on five tasks, accuracy on those same tasks did not improve (67.5% to 57.5%, not significant), so further training of this design was not pursued.
 6. About 40% of training tasks yield no learning signal because all rollouts agree, and on the test set 32 of 71 tasks are decided by task difficulty irrespective of the system.
 
-## 4.6 Threats to Validity
+## 4.7 Threats to Validity
 
 - **Statistical power.** With 71 tasks the 95% confidence interval of a paired difference is about ±5.6 points. Differences smaller than roughly 8 points could not be detected reliably, so a small effect of training in either direction cannot be excluded.
-- **Single runs.** Each system was trained and evaluated once. Variance across training runs was not measured.
+- **Single runs.** Each system was trained and evaluated once. Variance across training runs was not measured. The repeated-training experiment (Section 4.5) uses five tasks and eight rollouts per task and round, so a change of one or two correct rollouts per task is within sampling noise.
 - **Unequal step budgets.** The memory agent uses up to three stage budgets per attempt, whereas Spider-Agent was limited to 30 steps. The comparison favours the memory agent in compute, which strengthens rather than weakens the finding that it does not outperform the baseline.
 - **Order effects of the memory bank.** The bank accumulates across tasks, so results depend on task order. At evaluation the bank started empty for both memory-agent systems [VERIFY: that both evaluations ran the tasks in the same order].
 - **Quantisation mismatch.** Rollouts are sampled from an AWQ-quantised model and the adapter is trained on an NF4-quantised model. The measured discrepancy (0.02 to 0.04 nats per token) adds noise to the probability ratios.

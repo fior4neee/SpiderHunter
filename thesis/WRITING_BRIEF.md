@@ -44,7 +44,7 @@ You are helping me write my master's thesis, **"Towards Neurosymbolic AI Agents 
 
 ## Open items
 
-- **Pending experiment:** a repeated-training test on 5 tasks (`local170, local169, local007, local100, bq230`), 3 training rounds at lr 3e-5, then 1 evaluation round, frozen empty memory. Results go to a run folder ending in `_3rounds_eval_agemem_training_results`; summarise with `python3 summarize_rounds.py <folder>`. Its result fills the `[PENDING]` slot in Introduction contribution 3 and needs a short subsection in Results. Compare round 1 with the evaluation round only, and check the KL per update: if it stayed near 0.0003, the test is inconclusive.
+- **Repeated-training experiment (done, Results 4.5):** 5 tasks, 3 training rounds at lr 3e-5, then 1 evaluation round, frozen empty memory. KL 0.005–0.026 (adapter moved), success 67.5% → 57.5% (not significant). Further training (full iteration 2 run, mixed-only run) was dropped as a result. Folder: `/data/agemem_training_results/20261117_1916_*_3rounds_eval_agemem_training_results`.
 - **Not yet written:** Abstract, Chapter 5 (Discussion, Limitations, Future Work), Conclusion. The Discussion must address directly that the plain agent with the same model scores highest.
 - **Placeholders:** about 35 `[CITE]` and a dozen `[VERIFY]` markers. Do not invent references, figures or quotations. If you cannot confirm something, leave the marker and tell me.
 - **Unconfirmed figures in my notes:** Qwen2.5-Coder on Spider 1.0 (82.2% / 85.1%); the Spider 2.0 paper's error-analysis categories and percentages; current Spider 2.0 leaderboard figures. Results items marked `[FROM NOTES]` are from earlier analyses and have not been recomputed.
