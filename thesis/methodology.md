@@ -105,7 +105,7 @@ Analysis of the training logs of the first iteration identified four properties 
 1. **The trained steps were not the steps that solve the task.** Because final steps were taken from the end of each rollout, they were dominated by the terminating action, a fixed one-line response, and contained few query-writing steps. The remaining budget went to memory and context actions.
 2. **The memory content did not match the reward's assumption.** Although Stage 1 asked for procedural knowledge with the question withheld, most stored entries were database-specific schema facts, and exploration could not be directed at what the question needed.
 3. **Stage 2 trained a skill the task does not require.** Removing injected distractors is rewarded independently of the answer, and distractors do not occur in the task itself.
-4. **Memory was not consequential.** Stage 3 continued in a context that already contained what the agent had seen, so retrieving from $M_t$ was not necessary for solving the task.
+4. **Memory was not consequential.** Stage 2 reset the context, but its action space was not restricted and the question was visible, so the agent explored and solved the task there; Stage 3 continued in that context, so retrieving from $M_t$ was not necessary for solving the task (Section 5.1).
 
 ## 3.7 SpiderHunter Iteration 2: Question-Aware Exploration, Planning and Execution from Memory
 
