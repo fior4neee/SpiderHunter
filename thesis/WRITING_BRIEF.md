@@ -29,7 +29,7 @@ You are helping me write my master's thesis, **"Developing AI Agents for Complex
 - **Framing: this is an empirical investigation with a negative result, not a method that wins.** The research question is whether explicit memory, symbolic verification and RL improve an open model on enterprise text-to-SQL. The answer at this scale is no, and the thesis explains why.
 - **The four contributions, in this order** (see Introduction section 1.2):
   1. A controlled, database-disjoint comparison against the plain agent with the same model.
-  2. A diagnosis of why RL failed to learn: replay of an earlier answer in the final stage, gradient placed on Terminate and memory steps, a memory reward that tracks task ease, and about 40% of tasks giving no GRPO signal.
+  2. A diagnosis of why RL failed to learn. Iteration 1 followed AgeMem: the context was reset after Stage 1 (memory kept) to force the agent to store and retrieve. Mechanisms: the reset did not make memory necessary, because Stage 2 showed the question with unrestricted actions, so the agent solved the task there and Stage 3 (continuing Stage 2's context) replayed it with little retrieval; gradient placed on Terminate and memory steps, a memory reward that tracks task ease, and about 40% of tasks giving no GRPO signal.
   3. A redesign (iteration 2) that fixes these without lowering the success rate. Its effect under training is still open.
   4. The pipeline itself, with its symbolic checks.
 
