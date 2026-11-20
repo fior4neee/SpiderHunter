@@ -1,6 +1,6 @@
-Evaluating Exec Results:   0%|          | 0/10 [00:00<?, ?it/s]Evaluating Exec Results:  20%|██        | 2/10 [00:00<00:00, 18.59it/s]Evaluating Exec Results: 100%|██████████| 10/10 [00:00<00:00, 70.68it/s]
-{'bq001': 0, 'bq002': 0, 'bq003': 0, 'bq004': 0, 'bq008': 0, 'bq009': 0, 'bq010': 0, 'bq011': 0, 'bq268': 1, 'bq269': 1}
-Final score: 0.2, Correct examples: 2, Total examples: 10
-Real score: 0.003656307129798903, Correct examples: 2, Total examples: 547
-Correct IDs saved to: ../../spider2-lite/evaluation_suite/-ids.csv
+Evaluating Exec Results:   0%|          | 0/32 [00:00<?, ?it/s]Evaluating Exec Results:   6%|▋         | 2/32 [00:00<00:02, 14.60it/s]Evaluating Exec Results:  25%|██▌       | 8/32 [00:00<00:00, 30.06it/s]Evaluating Exec Results:  53%|█████▎    | 17/32 [00:00<00:00, 48.53it/s]Evaluating Exec Results:  72%|███████▏  | 23/32 [00:00<00:00, 46.96it/s]Evaluating Exec Results: 100%|██████████| 32/32 [00:00<00:00, 55.66it/s]
+{'bq002': 0, 'bq030': 0, 'bq039': 0, 'bq042': 1, 'bq089': 1, 'bq097': 1, 'bq108': 1, 'bq111': 0, 'bq112': 0, 'bq126': 1, 'bq162': 0, 'bq227': 1, 'bq234': 0, 'bq290': 0, 'bq300': 1, 'bq339': 1, 'bq354': 0, 'bq355': 1, 'bq402': 1, 'bq461': 0, 'ga012': 1, 'local017': 0, 'local024': 1, 'local031': 1, 'local097': 0, 'local100': 0, 'local114': 0, 'local275': 0, 'local297': 0, 'local335': 0, 'sf_bq212': 0, 'sf_bq345': 0}
+Final score: 0.40625, Correct examples: 13, Total examples: 32
+Real score: 0.02376599634369287, Correct examples: 13, Total examples: 547
+Correct IDs saved to: ../../spider2-lite/evaluation_suite/Qwen3.8-27B-gpt-4-try2-ids.csv
 TOTAL_GB_PROCESSED: 0.00000 GB

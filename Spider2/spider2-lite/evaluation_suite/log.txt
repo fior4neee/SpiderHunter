@@ -1,7 +1,6 @@
-Traceback (most recent call last):
-  File "/home/lphan26/Documents/SpiderHunter/Spider2/spider2-lite/evaluation_suite/evaluate.py", line 520, in <module>
-    evaluate_spider2sql(args, temp_path)
-  File "/home/lphan26/Documents/SpiderHunter/Spider2/spider2-lite/evaluation_suite/evaluate.py", line 425, in evaluate_spider2sql
-    pred_ids = [Path(file).stem for file in os.listdir(pred_result_dir) if file.endswith(".csv")]
-                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-FileNotFoundError: [Errno 2] No such file or directory: 'gpt-4o-test4'
+Evaluating Exec Results:   0%|          | 0/1 [00:00<?, ?it/s]Evaluating Exec Results: 100%|██████████| 1/1 [00:00<00:00, 181.70it/s]
+{'bq097': 0}
+Final score: 0.0, Correct examples: 0, Total examples: 1
+Real score: 0.0, Correct examples: 0, Total examples: 547
+Correct IDs saved to: bq097_agemem_eval-ids.csv
+TOTAL_GB_PROCESSED: 0.00000 GB

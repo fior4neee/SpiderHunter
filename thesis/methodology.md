@@ -44,7 +44,7 @@ The policy is Qwen3.8-27B [CITE] with a LoRA adapter [CITE] of rank 16 ($\alpha 
 - **Sampling.** The model is served with vLLM [CITE] using the 4-bit AWQ checkpoint `cyankiwi/Qwen3.8-27B-AWQ-INT4` [CITE], with a context window of 32,768 tokens and up to 16,384 generated tokens per step. Adapters are loaded at run time.
 - **Training.** The original weights are loaded with 4-bit NF4 quantisation and double quantisation [CITE: QLoRA], with bfloat16 computation and gradient checkpointing.
 
-The two 4-bit representations are not identical. For this reason the reference probabilities used in the objective (Section 3.4) are recomputed on the training model before each update, and the discrepancy between the two models is reported with the results. After each update the new adapter is loaded into the sampling server, and it is verified that its output probabilities differ from those of the base model before the next task begins.
+Sampling and training therefore use two different 4-bit quantisations of the same weights, AWQ and NF4, which assign slightly different probabilities to the same tokens. Two consequences follow. The policy that generates the rollouts is not exactly the policy that is optimised, and the adapter, which is trained against the NF4 weights, is applied to the AWQ weights during sampling. To keep the clipped objective (Section 3.4) consistent, the old-policy probabilities in the ratio are recomputed on the training model before each update instead of being taken from the sampling server; the remaining discrepancy between the two models is reported with the results (Section 4.2). All systems in the test-set comparison are served from the same AWQ checkpoint, so the mismatch does not affect the comparison between them. After each update the new adapter is loaded into the sampling server, and it is verified that its output probabilities differ from those of the base model before the next task begins.
 
 ## 3.4 Policy Optimisation
 
@@ -56,7 +56,7 @@ $$
 A_k = R(\tau_k) - \frac{1}{K}\sum_{j=1}^{K} R(\tau_j),
 $$
 
-without division by the group standard deviation [CITE: Dr. GRPO], and is assigned to every step of $\tau_k$. A task is skipped when all rollouts are correct or all are incorrect: in these cases the remaining variation in reward reflects style and not correctness.
+without division by the group standard deviation, following Dr. GRPO [CITE: Dr. GRPO], and is assigned to every step of $\tau_k$. Dividing by the standard deviation, as in the original GRPO objective, gives more weight to tasks whose rollouts nearly all agree, because their standard deviation is small, and so biases training by task difficulty. Considering only the correctness term ($\pm 0.6$), a rollout that fails on a task with 7 of 8 correct rollouts receives an advantage of $-1.05$ without the division but $-2.47$ with it, compared with $\pm 0.60$ and $\pm 0.94$ for a task with 4 of 8 correct. A task is skipped when all rollouts are correct or all are incorrect: in these cases the remaining variation in reward reflects style and not correctness.
 
 **Objective.** For a step with context $C_t$ and response tokens $x_{1:L}$, let $\rho_\ell = \pi_\theta(x_\ell \mid C_t, x_{<\ell}) / \pi_{\theta_{\text{old}}}(x_\ell \mid C_t, x_{<\ell})$ be the token-level probability ratio. The loss is the clipped surrogate
 
@@ -65,7 +65,7 @@ $$
 \qquad \epsilon = 0.2,
 $$
 
-with a fixed normaliser $Z = 1024$ in place of the sequence length, so that longer responses are not down-weighted. No KL penalty is applied. The divergence of the adapted policy from the base model is computed on a subset of steps and is used for monitoring only.
+with a fixed normaliser $Z = 1024$ in place of the sequence length, so that longer responses are not down-weighted. No KL penalty is applied, following DAPO [CITE: DAPO] and Dr. GRPO [CITE: Dr. GRPO], which both omit it: DAPO argues that when a long-reasoning model is trained, its distribution is expected to move far from the initial model, so the constraint is unnecessary, and Dr. GRPO sets its coefficient to zero throughout. The divergence of the adapted policy from the base model is computed on a subset of steps and is used for monitoring only.
 
 **Update.** The selected steps of a task are processed once. Parameters are updated with AdamW at a learning rate of $10^{-5}$ with gradient-norm clipping at 1.0.
 
@@ -100,12 +100,13 @@ Each update uses at most 32 steps of a task. Up to 30% of these are *final* step
 
 ## 3.6 Limitations Observed in Iteration 1
 
-Analysis of the training logs of the first iteration identified four properties of the design that limit what the policy gradient can teach. They are stated here because they motivate the second iteration; the supporting measurements are given in Section 4.3.
+Analysis of the training logs of the first iteration identified five properties of the design that limit what the policy gradient can teach. They are stated here because they motivate the second iteration; the supporting measurements are given in Section 4.3.
 
-1. **The trained steps were not the steps that solve the task.** Because final steps were taken from the end of each rollout, they were dominated by the terminating action, a fixed one-line response, and contained few query-writing steps. The remaining budget went to memory and context actions.
+1. **The trained steps were not the steps that solve the task.** Because final steps were taken from the end of each rollout, they were dominated by the terminating action, a fixed one-line response, and contained few query-writing steps. The remaining budget went to memory and context actions. Figure 3.x compares the composition of the trained steps with that of iteration 2 (`latex/figures/trained_steps.pdf`).
 2. **The memory content did not match the reward's assumption.** Although Stage 1 asked for procedural knowledge with the question withheld, most stored entries were database-specific schema facts, and exploration could not be directed at what the question needed.
 3. **Stage 2 trained a skill the task does not require.** Removing injected distractors is rewarded independently of the answer, and distractors do not occur in the task itself.
 4. **Memory was not consequential.** Stage 2 reset the context, but its action space was not restricted and the question was visible, so the agent explored and solved the task there; Stage 3 continued in that context, so retrieving from $M_t$ was not necessary for solving the task (Section 5.1).
+5. **Many tasks gave no usable learning signal.** When all eight rollouts of a task were correct, or all were incorrect, their rewards differed only in the memory and context terms, which reflect style rather than correctness, and the task was skipped; this happened for 106 of the 269 training tasks (Section 4.2; Figure 3.y, `latex/figures/task_outcomes.pdf`).
 
 ## 3.7 SpiderHunter Iteration 2: Question-Aware Exploration, Planning and Execution from Memory
 

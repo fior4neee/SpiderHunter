@@ -164,7 +164,7 @@ Reinforcement learning has become a standard stage in training LLMs. Reinforceme
 
 For tasks whose outcome can be verified automatically, a learned reward model can be replaced by the verifier itself. Group Relative Policy Optimisation (GRPO)~\cite{GRPO} removes the value function: it samples a group of responses to the same prompt and uses each response's reward relative to the group mean as its advantage. GRPO with verifiable rewards underlies the reasoning gains of DeepSeek-R1~\cite{deepseekr1}. Subsequent analyses identified biases in the original objective. Dr. GRPO~\cite{drgrpo} shows that normalising advantages by the group standard deviation and losses by response length bias the optimisation, and removes both; DAPO~\cite{dapo} introduces token-level loss aggregation, asymmetric clipping and the removal of groups in which all responses receive the same reward. The objective used in this thesis follows these modifications (Section~\ref{sec:3.4}).
 
-Reinforcement learning has also been applied to text-to-SQL, typically with execution correctness as the reward and a single query as the response~\cite{sqlr1,reasoningsql} [VERIFY: suitable references]. Training a multi-step, tool-using agent with reinforcement learning is less explored, because rewards arrive only at the end of long trajectories and each trajectory is expensive to sample.
+Reinforcement learning has also been applied to text-to-SQL with GRPO, using execution correctness against the gold query as the main reward, often combined with auxiliary rewards for format, syntax or schema linking, and a single query as the response~\cite{sqlr1,reasoningsql}. More recent work trains multi-turn, tool-using agents that execute queries against the database during an episode~\cite{mtirsql,marssql,sqltrail,trustsql}, evaluated on benchmarks such as Spider 1.0 and BIRD. HarnessSQL~\cite{harnesssql} trains Qwen3 models of 8 and 14 billion parameters on Spider 2.0-SQLite, the 135 SQLite tasks of Spider 2.0-Lite: it first fine-tunes them on verified multi-turn trajectories produced by a larger teacher model and then applies execution-reward RL. Its training tasks are generated from the same databases as its test tasks, so its evaluation is not database-disjoint. In this multi-turn setting the reward often arrives only at the end of a long trajectory, and each trajectory is expensive to sample.
 
 \section{Verifying Model Output in Text-to-SQL}\label{sec:2.6}
 
@@ -185,7 +185,7 @@ The methods above pair a neural generator with a rule-based check of its output 
 
 \section{Positioning of this Thesis}\label{sec:2.7}
 
-Existing methods for Spider 2.0 either prompt or fine-tune a model to produce a query, or run a fixed agent loop with a frozen model. This thesis instead trains the agent itself with reinforcement learning, in the setting where the benchmark shows the largest gap: long, exploratory trajectories over large unfamiliar schemas. It combines three elements that have not, to our knowledge, been combined for this task: an agent-managed long-term memory following AgeMem, GRPO training on a 27-billion-parameter open model with an execution-based reward, and rule-based checks that ground the agent's plan in the schema and the observed data. The evaluation is database-disjoint, so that neither the trained weights nor the persistent memory can carry knowledge of a test database.
+Most methods evaluated on Spider 2.0 prompt or fine-tune a model to produce a query, or run a fixed agent loop with a frozen model, and the reinforcement learning of multi-turn text-to-SQL agents has mostly been evaluated on earlier benchmarks or, in the case of HarnessSQL, without separating training and test databases (Section~\ref{sec:2.5}). This thesis trains the agent itself with reinforcement learning on Spider 2.0-Lite, in the setting where the benchmark shows the largest gap: long, exploratory trajectories over large unfamiliar schemas. It combines three elements that have not, to my knowledge, been combined for this task: an agent-managed long-term memory following AgeMem, GRPO training on a 27-billion-parameter open model with an execution-based reward, and rule-based checks that ground the agent's plan in the schema and the observed data. The evaluation is database-disjoint, so that neither the trained weights nor the persistent memory can carry knowledge of a test database.
 
 \chapter{Method}\label{chap:method}
 This chapter describes SpiderHunter, the agent and training pipeline proposed in this thesis, and the protocol used to evaluate it. SpiderHunter was developed in two iterations. Sections~\ref{sec:3.1} to 3.4 describe what the two share: the task, the agent and its memory, the model, and the policy-gradient objective. Section~\ref{sec:3.5} describes the first iteration, which was trained on the full training set and evaluated on the test set. Section~\ref{sec:3.6} states the limitations observed in it, and Section~\ref{sec:3.7} describes the second iteration that was designed in response. Section~\ref{sec:3.8} gives the data and evaluation protocol.
@@ -218,7 +218,7 @@ The SpiderHunter agent extends Spider-Agent~\cite{spider2}, the reference agent 
     \end{tabularx}
 \end{table}
 
-Over-long observations are truncated. If the agent repeats an identical action it is warned once; a second repetition ends the episode. If the agent terminates the final stage without having written \texttt{result.csv}, it receives one reminder and two additional steps.
+Over-long observations are truncated. If the agent repeats an identical action it is warned once; a second repetition ends the episode. If the agent terminates the final stage without having written \texttt{result.csv}, it receives one reminder and two additional steps. This was a crucial motivation behind implementing Agentic Memory to the plain Spider-Agent.
 
 \begin{figure}[htbp]{Example of plain Spider-Agent hitting context window of the model, forcing truncation and losing out on full schema information.}
     \centering
@@ -238,14 +238,14 @@ The memory is persistent across tasks. Every rollout of a task starts from the s
 
 \section{Model and Training Infrastructure}\label{sec:3.3}
 
-The policy is Qwen3.8-27B~[CITE] with a LoRA adapter~\cite{lora} of rank 16 ($\alpha = 32$, dropout 0.05) on the attention and feed-forward projection matrices. Sampling and training run on two separate 48 GB GPUs:
+The policy is Qwen3.8-27B~\cite{Qwen3.8-27B} with a LoRA adapter~\cite{lora} of rank 16 ($\alpha = 32$, dropout 0.05) on the attention and feed-forward projection matrices. Sampling and training run on two separate 48 GB GPUs:
 
 \begin{itemize}
     \item \textbf{Sampling.} The model is served with vLLM~\cite{vllm} using the 4-bit AWQ checkpoint \texttt{cyankiwi/Qwen3.8-27B-AWQ-INT4}~\cite{awq}, with a context window of 32,768 tokens and up to 16,384 generated tokens per step. Adapters are loaded at run time.
     \item \textbf{Training.} The original weights are loaded with 4-bit NF4 quantisation and double quantisation~\cite{qlora}, with bfloat16 computation and gradient checkpointing.
 \end{itemize}
 
-The two 4-bit representations are not identical. For this reason the reference probabilities used in the objective (Section~\ref{sec:3.4}) are recomputed on the training model before each update, and the discrepancy between the two models is reported with the results. After each update the new adapter is loaded into the sampling server, and it is verified that its output probabilities differ from those of the base model before the next task begins.
+Sampling and training therefore use two different 4-bit quantisations of the same weights, AWQ and NF4, which assign slightly different probabilities to the same tokens. Two consequences follow. The policy that generates the rollouts is not exactly the policy that is optimised, and the adapter, which is trained against the NF4 weights, is applied to the AWQ weights during sampling. To keep the clipped objective (Section~\ref{sec:3.4}) consistent, the old-policy probabilities in the ratio are recomputed on the training model before each update instead of being taken from the sampling server; the remaining discrepancy between the two models is reported with the results (Section~\ref{sec:4.2}). All systems in the test-set comparison are served from the same AWQ checkpoint, so the mismatch does not affect the comparison between them. After each update the new adapter is loaded into the sampling server, and it is verified that its output probabilities differ from those of the base model before the next task begins.
 
 \section{Policy Optimisation}\label{sec:3.4}
 
@@ -257,7 +257,7 @@ Both iterations use the same objective and differ only in the reward (Sections~\
 A_k = R(\tau_k) - \frac{1}{K}\sum_{j=1}^{K} R(\tau_j),
 \]
 
-without division by the group standard deviation~\cite{drgrpo}, and is assigned to every step of $\tau_k$. A task is skipped when all rollouts are correct or all are incorrect: in these cases the remaining variation in reward reflects style and not correctness.
+without division by the group standard deviation, following Dr. GRPO~\cite{drgrpo}, and is assigned to every step of $\tau_k$. Dividing by the standard deviation, as in the original GRPO objective, gives more weight to tasks whose rollouts nearly all agree, because their standard deviation is small, and so biases training by task difficulty. Considering only the correctness term ($\pm 0.6$), a rollout that fails on a task with 7 of 8 correct rollouts receives an advantage of $-1.05$ without the division but $-2.47$ with it, compared with $\pm 0.60$ and $\pm 0.94$ for a task with 4 of 8 correct. A task is skipped when all rollouts are correct or all are incorrect: in these cases the remaining variation in reward reflects style and not correctness.
 
 \textbf{Objective.} For a step with context $C_t$ and response tokens $x_{1:L}$, let $\rho_\ell = \pi_\theta(x_\ell \mid C_t, x_{<\ell}) / \pi_{\theta_{\text{old}}}(x_\ell \mid C_t, x_{<\ell})$ be the token-level probability ratio. The loss is the clipped surrogate
 
@@ -266,7 +266,7 @@ without division by the group standard deviation~\cite{drgrpo}, and is assigned 
 \qquad \epsilon = 0.2,
 \]
 
-with a fixed normaliser $Z = 1024$ in place of the sequence length, so that longer responses are not down-weighted. No KL penalty is applied. The divergence of the adapted policy from the base model is computed on a subset of steps and is used for monitoring only.
+with a fixed normaliser $Z = 1024$ in place of the sequence length, so that longer responses are not down-weighted. No KL penalty is applied, following DAPO~\cite{dapo} and Dr. GRPO~\cite{drgrpo}, which both omit it: DAPO argues that when a long-reasoning model is trained, its distribution is expected to move far from the initial model, so the constraint is unnecessary, and Dr. GRPO sets its coefficient to zero throughout. The divergence of the adapted policy from the base model is computed on a subset of steps and is used for monitoring only.
 
 \textbf{Update.} The selected steps of a task are processed once. Parameters are updated with AdamW at a learning rate of $10^{-5}$ with gradient-norm clipping at 1.0.
 
@@ -303,14 +303,27 @@ Each update uses at most 32 steps of a task. Up to 30\% of these are \textit{fin
 
 \section{Limitations Observed in Iteration 1}\label{sec:3.6}
 
-Analysis of the training logs of the first iteration identified four properties of the design that limit what the policy gradient can teach. They are stated here because they motivate the second iteration; the supporting measurements are given in Section~\ref{sec:4.3}.
+Analysis of the training logs of the first iteration identified five properties of the design that limit what the policy gradient can teach. They are stated here because they motivate the second iteration; the supporting measurements are given in Section~\ref{sec:4.3}.
 
 \begin{enumerate}
-    \item \textbf{The trained steps were not the steps that solve the task.} Because final steps were taken from the end of each rollout, they were dominated by the terminating action, a fixed one-line response, and contained few query-writing steps. The remaining budget went to memory and context actions.
+    \item \textbf{The trained steps were not the steps that solve the task.} Because final steps were taken from the end of each rollout, they were dominated by the terminating action, a fixed one-line response, and contained few query-writing steps. The remaining budget went to memory and context actions. Figure~\ref{fig:trained_steps} compares the composition of the trained steps with that of iteration 2.
     \item \textbf{The memory content did not match the reward's assumption.} Although Stage 1 asked for procedural knowledge with the question withheld, most stored entries were database-specific schema facts, and exploration could not be directed at what the question needed.
     \item \textbf{Stage 2 trained a skill the task does not require.} Removing injected distractors is rewarded independently of the answer, and distractors do not occur in the task itself.
     \item \textbf{Memory was not consequential.} Stage 2 reset the context, but its action space was not restricted and the question was visible, so the agent explored and solved the task there; Stage 3 continued in that context, so retrieving from $M_t$ was not necessary for solving the task (Section~\ref{sec:5.1}).
+    \item \textbf{Many tasks gave no usable learning signal.} When all eight rollouts of a task were correct, or all were incorrect, their rewards differed only in the memory and context terms, which reflect style rather than correctness, and the task was skipped; this happened for 106 of the 269 training tasks (Section~\ref{sec:4.2}; Figure~\ref{fig:task_outcomes}).
 \end{enumerate}
+
+\begin{figure}[htbp]{Composition of the steps trained in each update. Iteration 1 trained 32 steps per update: 22 memory and context actions and 10 final steps, of which about 72\% were the terminating action (estimated from the evaluation rollouts under the same selection rule). Iteration 2 trained up to 48 steps, mostly Stage 3 solving steps (mean over 16 updates)}
+    \centering
+    \includegraphics[width=\linewidth]{figures/trained_steps.pdf}
+    \label{fig:trained_steps}
+\end{figure}
+
+\begin{figure}[htbp]{Correct rollouts out of eight for each of the 269 training tasks of iteration 1, rebuilt from the training logs. The 106 tasks with all rollouts incorrect or all correct were skipped}
+    \centering
+    \includegraphics[width=\linewidth]{figures/task_outcomes.pdf}
+    \label{fig:task_outcomes}
+\end{figure}
 
 \section{SpiderHunter Iteration 2: Question-Aware Exploration, Planning and Execution from Memory}\label{sec:3.7}
 
@@ -725,6 +738,8 @@ Section~\ref{sec:4.7} lists the threats to the validity of the measurements them
 \textbf{Ablations with the same model.} The most immediate step is to evaluate each component separately against the plain agent with the same model: the agent with the question visible in exploration but without memory, with memory but without stages, and with the plan validation and result checks added to the plain agent alone. This would identify whether any component helps, and would test the explanations of Section~\ref{sec:5.1}. The second iteration should also be evaluated on the test split without training.
 
 \textbf{Finer credit assignment.} Long, multi-stage trajectories with a single terminal reward give a weak signal. Rewards for intermediate steps, for example from the execution of partial queries or from a learned process reward model~\cite{prm}, or advantages estimated per stage, could focus the gradient on the steps that matter. Training on the final stage alone, given a fixed exploration and plan, would also shorten the horizon considerably.
+
+\textbf{A supervised start and a simpler reward.} HarnessSQL~\cite{harnesssql} reports that execution-reward RL applied directly to Qwen3-8B raised its accuracy on Spider 2.0-SQLite only from 15.5\% to 20.0\%, whereas supervised fine-tuning on verified trajectories followed by the same RL raised it to 45.2\%, using a binary end-of-episode execution reward and no auxiliary terms. The result for RL alone is consistent with the small effect of training observed in this thesis, and the comparison suggests two changes to the training loop. First, the reward could be reduced to execution correctness, removing the memory term, whose relation to success within a task was weak (Section~\ref{sec:5.3}). Second, the policy could be fine-tuned on correct rollouts before RL is applied. HarnessSQL obtained its trajectories from a 27-billion-parameter Qwen model and found that a weaker teacher degraded the student, but the first iteration of SpiderHunter alone produced 1,100 correct rollouts with a model of the same size (Section~\ref{sec:4.2}), which could serve as such data, as in rejection-sampling fine-tuning~\cite{rft}. Its gains, however, were measured on the databases it was trained on, so the size of the improvement under a database-disjoint evaluation remains to be established.
 
 \textbf{Better use of each task.} Restricting training to tasks with mixed outcomes, sampling larger groups for them, and resampling tasks whose groups agree would increase the fraction of rollouts that carry a learning signal~\cite{dapo}. Rejection-sampling fine-tuning on correct trajectories~\cite{rft} is a cheaper alternative that would establish whether the model can learn from its own successful attempts at all.
 
