@@ -99,6 +99,55 @@ def task_outcomes():
     plt.close(fig)
 
 
+
+
+def training_curve():
+    """KL from the base model per update and the adapter-verification difference, iteration 1.
+
+    Data: figures/iter1_kl_verification.json, extracted only from the 20 iteration 1
+    training-run logs (28 Oct - 5 Nov 2026; 16 contain updates; listed under "logs": each writes to
+    an iteration 1 run folder with K=8, temperature 0.9 and stage budgets 30/30/30). It holds
+    every "GRPO update: ... kl=" line (168 updates; 162 belong to the tasks whose results
+    were kept) and every "Adapter verification: ... diff=" line (182: one after each update
+    and one when each run resumed the adapter).
+    """
+    import json
+    import statistics
+    d = json.load(open("figures/iter1_kl_verification.json"))
+    kl_t = [t for t, _ in d["kl"]]
+    kl = [v for _, v in d["kl"]]
+    ver = list(d["ver"])
+    x = list(range(1, len(kl) + 1))
+    w = 15
+    med = [statistics.median(kl[max(0, i - w // 2): i + w // 2 + 1]) for i in range(len(kl))]
+    # place each verification at the number of updates completed before it
+    vx = [sum(1 for t in kl_t if t <= tv) for tv, _ in ver]
+    vy = [v for _, v in ver]
+
+    fig, ax = plt.subplots(figsize=(6.3, 3.0))
+    ax.plot(x, kl, color="#2a78d6", linewidth=0.8, alpha=0.35)
+    ax.plot(x, med, color="#2a78d6", linewidth=2.0,
+            label="KL from base model per update (nats/token; line: running median of 15)")
+    ax.scatter(vx, vy, s=14, color="#eb6834", edgecolor=SURFACE, linewidth=0.6, zorder=3,
+               label="Adapter verification difference (nats, 5-token probe)")
+    ax.set_yscale("log")
+    top = 1.0  # a few unstable updates reach far higher; drawn as markers on the top edge
+    over = [(xi, v) for xi, v in zip(x, kl) if v > top]
+    ax.scatter([xi for xi, _ in over], [top] * len(over), marker="^", s=22, color="#2a78d6",
+               zorder=3, label=f"Update with KL above 1 ({len(over)}; values not to scale)")
+    ax.set_ylim(1e-4, top * 1.4)
+    ax.set_xlim(0, len(kl) + 2)
+    ax.set_xlabel("GRPO update (in training order)")
+    ax.set_ylabel("nats (log scale)")
+    ax.yaxis.grid(True, color=GRID, linewidth=0.6, which="major")
+    ax.set_axisbelow(True)
+    ax.legend(fontsize=8, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1)
+    fig.tight_layout()
+    fig.savefig("figures/training_curve.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     trained_steps()
     task_outcomes()
+    training_curve()

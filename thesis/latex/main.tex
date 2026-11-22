@@ -3,6 +3,9 @@
 \documentclass{uetgraduation}
 \usepackage[backend=biber, style=numeric, sorting=none]{biblatex} % Common styles: numeric, authoryear, apa, ieee
 \usepackage{tabularx,booktabs}
+\usepackage{listings}
+\usepackage{url}
+\lstset{basicstyle=\ttfamily\footnotesize, breaklines=true, columns=fullflexible, keepspaces=true, frame=single, framerule=0.4pt, xleftmargin=2pt, xrightmargin=2pt}
 \renewcommand\tabularxcolumn[1]{>{\raggedright\arraybackslash}p{#1}} % long table cells: ragged right
 \addbibresource{references.bib} % Include the .bib extension
 % The class has no \chapter*, which biblatex's default heading uses: lay the heading out
@@ -93,7 +96,7 @@ This thesis is an empirical investigation of whether explicit memory, rule-based
 \begin{enumerate}
     \item \textbf{A controlled evaluation against the base agent.} The unmodified Spider-Agent, the SpiderHunter agent and the trained SpiderHunter agent are compared on 71 tasks from databases unseen in training, with the same model, number of attempts, sampling temperature and grader. With Qwen3.8-27B, the plain agent solves 45.4\% of attempts, against 43.3\% for the SpiderHunter agent and 42.6\% after training; none of the differences is significant. The much higher accuracy than that reported for earlier open models (5.3\% for Qwen2.5-Coder) is therefore attributable to the base model and not to the method. This baseline is the control needed to attribute gains on Spider 2.0 to a method rather than to the progress of the underlying model.
     \item \textbf{A diagnosis of why reinforcement learning failed to improve the agent.} An analysis of the training of the first iteration identifies four mechanisms that apply to multi-stage, tool-using agents generally: (i) a context reset cannot make memory necessary while the database remains accessible: when the context carries over into the final stage, the agent derives the answer in an earlier stage and the final stage merely reproduces it, leaving little to learn from the steps that are rewarded; when the context is reset, the agent explores the database again instead of relying on what it stored, so the reset costs steps without making the memory consequential; (ii) selecting training steps by their position in the trajectory places the gradient mostly on terminating responses and memory actions rather than on the steps that write the query; (iii) a memory reward based on overlap with the reference query's schema elements tracks success across tasks but not within a task, and so rewards task ease rather than memory quality; and (iv) about 40\% of training tasks provide no learning signal under GRPO because all sampled attempts agree.
-    \item \textbf{A redesign that addresses these mechanisms.} A second iteration clears the context before the final stage so that the answer must be derived from the stored memory and a validated plan, and selects training steps by their role. It maintains the success rate of the first design while placing 64\% of the trained steps on the steps that solve the task. Training it does not, however, improve accuracy: in a repeated-training experiment on five tasks, three rounds of training moved the adapter as far from the base model as in the first iteration, yet its success rate on those same tasks fell from 67.5\% to 57.5\% (not significant). Further training of this design was therefore not pursued.
+    \item \textbf{A redesign that addresses these mechanisms.} A second iteration replaces the distractor stage with a planning stage, in which the agent must submit a plan that is validated against the schema and the observed data before it solves the task in Stage 3; all memory and context tools, including filtering and summarisation, are available from Stage 1 onwards. Before Stage 3 the short-term context is reset and the files created earlier are deleted, so that the answer must be derived from the stored memory and the validated plan. Training steps are selected by their role. The redesign maintains the success rate of the first design while placing 64\% of the trained steps on the steps that solve the task. Training it does not, however, improve accuracy: in a repeated-training experiment on five tasks, three rounds of training moved the adapter as far from the base model as in the first iteration, yet its success rate on those same tasks fell from 67.5\% to 57.5\% (not significant). Further training of this design was therefore not pursued.
     \item \textbf{A training pipeline with rule-based checks.} A multi-stage agent with long-term memory, context management and rule-based checks that accept a plan only if its tables and columns exist and its filter values have been observed in the data, and that inspect the answer for structural defects; trained with GRPO on a 27-billion-parameter model, with sampling and training on separate quantised copies of the model. 
 \end{enumerate}
 
@@ -150,7 +153,7 @@ The agentic setting more than doubles the accuracy of GPT-4o relative to the bes
     \label{fig:spider2_errors}
 \end{figure}
 
-\textbf{Subsequent progress} Spider 2.0 has an active public leaderboard, and later systems built on newer models have reported substantially higher accuracies than those in Figure~\ref{fig:spider_agent} \cite{spider2leaderboard}. As of writing this thesis, Spider2-Lite's highest accuracy reported is 76.23\%. Open models of recent generations have also improved: in our own experiments, Spider-Agent with Qwen3.8-27B solves 45.4\% of the attempts on the 71 non-Snowflake tasks of our test split (Chapter~\ref{chap:experiments}). Because that split is a subset and uses a different model, the figure is not directly comparable with Figure~\ref{fig:spider_agent}, but it shows that the benchmark remains far from solved while being within reach of open models.
+\textbf{Subsequent progress} Spider 2.0 has an active public leaderboard, and later systems built on newer models have reported substantially higher accuracies than those in Figure~\ref{fig:spider_agent} \cite{spider2leaderboard}. As of writing this thesis, Spider2-Lite's highest accuracy reported is 76.23\%. Open models of recent generations have also improved: in my own experiments, Spider-Agent with Qwen3.8-27B solves 45.4\% of the attempts on the 71 non-Snowflake tasks of my test split (Chapter~\ref{chap:experiments}). Because that split is a subset and uses a different model, the figure is not directly comparable with Figure~\ref{fig:spider_agent}, but it shows that the benchmark remains far from solved while being within reach of open models.
 
 \section{Memory for LLM Agents}\label{sec:2.4}
 
@@ -192,7 +195,7 @@ This chapter describes SpiderHunter, the agent and training pipeline proposed in
 
 \section{Problem Formulation}\label{sec:3.1}
 
-We consider text-to-SQL as an interactive task. Given a natural-language question $q$ and a database $\mathcal{D}$ that is accessible only through tools, an agent must produce a result table $\hat{y}$ (written to \texttt{result.csv}) that matches the reference result $y^{*}$ obtained by executing a gold query on $\mathcal{D}$. The agent is a language-model policy $\pi_\theta$ that, at step $t$, receives a context $C_t$ (system prompt, question, and the history of its own actions and the resulting observations) and emits a response containing a free-text thought and exactly one action $a_t$. The environment executes $a_t$ and returns an observation $o_{t+1}$. An episode $\tau$ ends when the agent issues a terminating action or exhausts its step budget.
+I consider text-to-SQL as an interactive task. Given a natural-language question $q$ and a database $\mathcal{D}$ that is accessible only through tools, an agent must produce a result table $\hat{y}$ (written to \texttt{result.csv}) that matches the reference result $y^{*}$ obtained by executing a gold query on $\mathcal{D}$. The agent is a language-model policy $\pi_\theta$ that, at step $t$, receives a context $C_t$ (system prompt, question, and the history of its own actions and the resulting observations) and emits a response containing a free-text thought and exactly one action $a_t$. The environment executes $a_t$ and returns an observation $o_{t+1}$. An episode $\tau$ ends when the agent issues a terminating action or exhausts its step budget.
 
 In addition to the short-term context $C_t$, the agent maintains a long-term memory $M_t$, an external store of text entries that it reads and writes through dedicated actions. The research question is whether $\pi_\theta$ can be trained with reinforcement learning to manage $C_t$ and $M_t$, and to solve the task with their help, more effectively than the same model without training.
 
@@ -331,11 +334,11 @@ The second iteration keeps the agent, the model and the objective, and changes t
 
 \subsection{Rollout}\label{sec:3.7.1}
 
-The question $q$ is visible in all stages.
+Different to Iteration 1, the question $q$ is visible in all stages.
 
-\textbf{Stage 1: question-aware exploration ($\tau^{(1)}$, 30 steps).} The agent explores the database with shell commands and targeted SQL, and stores verified, database-specific facts in $M_t$: the tables and columns the question requires, join keys, observed filter values, and confirmed quirks such as dates stored as strings. A \texttt{result.csv} produced in this stage is deleted.
+\textbf{Stage 1: question-aware exploration ($\tau^{(1)}$, 30 steps).} The agent explores the database with shell commands and targeted SQL, and stores verified, database-specific facts in $M_t$: the tables and columns the question requires, join keys, observed filter values, and confirmed quirks such as dates stored as strings. Stage 1's design in Iteration 2 is largely the same as Iteration 1, but now the agent is exposed to the question and is given every memory tool, including the short-term context management actions of \texttt{FILTER\_CONTEXT} and \texttt{SUMMARY\_CONTEXT}. Any rewards from memory are now tied to Stage 1.
 
-\textbf{Stage 2: planning ($\tau^{(2)}$, 5 steps).} The agent must call \texttt{Submit\_plan} with a structured plan consisting of the tables to read, the join keys, the filters with their literal values, the output columns, and the grain of the result (what one row represents). SQL and memory actions remain available so that a column or value can be confirmed, but shell and file actions are blocked, so the answer cannot be produced here. The stage ends when a plan is accepted (Section~\ref{sec:3.7.2}) or the budget is exhausted.
+\textbf{Stage 2: planning ($\tau^{(2)}$, 5 steps).} The agent must call \texttt{Submit\_plan} with a structured plan consisting of the tables to read, the join keys, the filters with their literal values, the output columns, and the grain of the result (what one row represents). SQL and memory actions remain available so that a column or value can be confirmed, but shell and file actions are blocked. This is to prevent the agent producing a result.csv prematurely. An SQL action can still save its result to a file, but any file created before Stage 3 is deleted (see Stage 3 below); in the reported runs no answer file was written in this stage. The stage ends when a plan is accepted (Section~\ref{sec:3.7.2}) or the budget is exhausted.
 
 \textbf{Stage 3: task execution ($\tau^{(3)}$, 20 steps).} Before this stage the conversation is cleared to the system prompt, and every file the agent created during Stages 1 and 2 is removed from the working directory. The agent receives the question, its accepted plan, and an instruction to retrieve from $M_t$ before writing the query. The only information carried from the earlier stages is therefore what the agent chose to store in long-term memory and in its plan. This makes the memory actions of $\tau^{(1)}$ consequential for the outcome, and ensures that the steps of $\tau^{(3)}$ constitute the actual derivation of the answer.
 
@@ -391,7 +394,10 @@ Gradient accumulation was 16 steps for the first 20 tasks and 4 thereafter (3 an
 
 \subsection{Summary of differences}\label{sec:3.7.5}
 
-\begin{table}[htbp]{Differences between iteration 1 and iteration 2}
+Table~\ref{tab:3.3} summarises the differences between the two iterations.
+
+
+\begin{table}[H]{Differences between iteration 1 and iteration 2}
     \label{tab:3.3}
     \centering\small
     \begin{tabularx}{\linewidth}{lXX}
@@ -399,9 +405,10 @@ Gradient accumulation was 16 steps for the first 20 tasks and 4 thereafter (3 an
      & Iteration 1 & Iteration 2 \\
     \midrule
     Question in Stage 1 & withheld & visible \\
-    Stage 1 memories & procedural, reusable & database-specific facts for the question \\
+    Stage 1 instruction & store procedural, reusable knowledge & store database-specific facts for the question \\
     Stage 2 & context control under injected distractors & structured plan, validated by rules \\
-    Context entering Stage 3 & retained from Stage 2 & cleared; created files removed \\
+    Stage 2 actions & unrestricted (the agent solved the task there) & SQL, memory and \texttt{Submit\_plan} only; shell and file actions blocked \\
+    Context reset & before Stage 2 (Stage 3 continues in Stage 2's context) & before Stage 3; created files removed \\
     Step budgets (S1 / S2 / S3) & 30 / 30 / 30 & 30 / 5 / 20 \\
     Reward terms & task, context, memory (judge, maintenance, relevance) & task, memory (per-step relevance) \\
     Rule-based checks & none & plan validation, result check \\
@@ -413,7 +420,7 @@ Gradient accumulation was 16 steps for the first 20 tasks and 4 thereafter (3 an
 
 \section{Data and Evaluation Protocol}\label{sec:3.8}
 
-\textbf{Dataset.} Experiments use Spider 2.0-Lite~\cite{spider2}, which contains 547 tasks over BigQuery, Snowflake and SQLite databases. Tasks are split by database, so that no database in the test set occurs in training (435 training and 112 test tasks). This prevents schema knowledge from leaking to the test set through either the adapter weights or the persistent memory bank. Snowflake tasks are excluded, leaving 269 training tasks and 71 test tasks. The Snowflake databases are available only through a shared evaluation account provided by the benchmark's authors. Access to this account was obtained at the start of the study, and queries executed normally on 16 September 2026. From 24 September 2026 every query was rejected with the message that the account was suspended for lack of a payment method, and the same error was still returned on 12 October 2026. Neither a new registration nor contact with the maintainers restored access, and the benchmark's repository had earlier reported suspensions of this account~[CITE: Spider 2.0 repository, news entry of 12 August 2026]. Snowflake tasks were therefore excluded from 30 September 2026 onwards.
+\textbf{Dataset.} Experiments use Spider 2.0-Lite~\cite{spider2}, which contains 547 tasks over BigQuery, Snowflake and SQLite databases. Tasks are split by database, so that no database in the test set occurs in training (435 training and 112 test tasks). This prevents schema knowledge from leaking to the test set through either the adapter weights or the persistent memory bank. Snowflake tasks are excluded, leaving 269 training tasks and 71 test tasks. The Snowflake databases are available only through a shared evaluation account provided by the benchmark's authors. Access to this account was obtained at the start of the study, and queries executed normally on 16 September 2026. From 24 September 2026 every query was rejected with the message that the account was suspended for lack of a payment method, and the same error was still returned on 12 October 2026. Neither a new registration nor contact with the maintainers restored access, and the benchmark's repository had earlier reported suspensions of this account~\cite{spider2repo}. Snowflake tasks were therefore excluded from 30 September 2026 onwards.
 
 \begin{table}[htbp]{Tasks in the database-disjoint split, excluding Snowflake}
     \label{tab:3.4}
@@ -428,9 +435,9 @@ Gradient accumulation was 16 steps for the first 20 tasks and 4 thereafter (3 an
     \end{tabular}
 \end{table}
 
-The released task file of Spider 2.0-Lite does not include difficulty labels. They were assigned in this thesis with the criterion of the Spider 2.0 paper (Section~\ref{sec:2.1}): the gold query is split on whitespace, and fewer than 80 tokens is easy, 80 to 159 medium, and 160 or more hard. Of the 340 non-Snowflake tasks, 166 have a public gold query, and their labels follow this criterion exactly [VERIFY: how the remaining 174 tasks, whose gold query is not in the public release, were labelled].
+The released task file of Spider 2.0-Lite does not include difficulty labels. They were assigned in this thesis with the criterion of the Spider 2.0 paper (Section~\ref{sec:2.1}): the gold query is split on whitespace, and fewer than 80 tokens is easy, 80 to 159 medium, and 160 or more hard. The token counts were taken from the benchmark's evaluation file (\texttt{spider2lite\_eval.jsonl}), which records the count (\texttt{toks}) for every task, including the 174 non-Snowflake tasks whose gold query is not in the public release. For the 166 non-Snowflake tasks with a public gold query, the recorded count equals the whitespace token count of the query in 164 cases, and all 340 labels agree with the criterion applied to the recorded counts.
 
-\textbf{Metric.} Correctness is determined by the benchmark's execution-based evaluation, which compares \texttt{result.csv} with the gold result on the columns designated for each task, with or without regard to row order as the task specifies. Each test task is attempted $K = 4$ times independently at temperature 0.7. We report pass@1, the mean fraction of correct attempts per task, and pass@4, the fraction of tasks with at least one correct attempt. pass@1 is therefore the execution accuracy averaged over the four attempts.
+\textbf{Metric.} Correctness is determined by the benchmark's execution-based evaluation, which compares \texttt{result.csv} with the gold result on the columns designated for each task, with or without regard to row order as the task specifies. Each test task is attempted $K = 4$ times independently at temperature 0.7. I report pass@1, the mean fraction of correct attempts per task, and pass@4, the fraction of tasks with at least one correct attempt. pass@1 is therefore the execution accuracy averaged over the four attempts. pass@4 is reported because both training and inference-time selection depend on whether a correct answer lies among several samples: GRPO learns only from tasks whose sampled attempts differ in correctness (Section~\ref{sec:3.4}), and methods that select among sampled candidates by voting over execution results, such as ReFoRCE, report the analogous best-of-$k$ accuracy~\cite{reforce}. pass@4 is an upper bound on what such selection could achieve with four attempts, not the accuracy of a voting method, and it is not comparable with the single-attempt accuracies of the leaderboard.
 
 \textbf{Systems compared.} (i) The unmodified Spider-Agent, without memory actions and with a budget of 30 steps; (ii) the SpiderHunter agent (iteration 1) with the base model and no adapter; and (iii) the same agent with the adapter trained on the full training set. All three use the same quantised model, number of attempts, temperature and grading procedure, so that differences can be attributed to the agent design (i versus ii) and to training (ii versus iii). Iteration 2 was not evaluated on the test split; it is assessed by its rollout success rate during training (Section~\ref{sec:4.4}) and by a repeated-training experiment on training tasks (Section~\ref{sec:4.5}).
 
@@ -443,8 +450,8 @@ Table~\ref{tab:4.1} reports pass@1 and pass@4 on the 71 test tasks for the unmod
 
 \begin{table}[htbp]{Test-set accuracy (pass@1 / pass@4, \%). $K = 4$ attempts per task, temperature 0.7}
     \label{tab:4.1}
-    \centering\footnotesize\setlength{\tabcolsep}{3pt}
-    \begin{tabularx}{\linewidth}{Xcccccc}
+    \centering\footnotesize\setlength{\tabcolsep}{2.2pt}
+    \begin{tabular}{@{}lcccccc@{}}
     \toprule
     System & All (71) & Easy (16) & Medium (24) & Hard (31) & BigQuery (44) & SQLite (27) \\
     \midrule
@@ -452,15 +459,15 @@ Table~\ref{tab:4.1} reports pass@1 and pass@4 on the 71 test tasks for the unmod
     Memory agent, base model & 43.3 / 60.6 & 59.4 / 75.0 & \textbf{53.1} / \textbf{79.2} & 27.4 / 38.7 & 40.3 / 56.8 & 48.1 / 66.7 \\
     Memory agent, trained adapter & 42.6 / 59.2 & 57.8 / 75.0 & 50.0 / 70.8 & 29.0 / 41.9 & \textbf{41.5} / 56.8 & 44.4 / 63.0 \\
     \bottomrule
-    \end{tabularx}
+    \end{tabular}
 \end{table}
 
 The three systems are within 2.8 points of one another on pass@1 and 4.2 points on pass@4. Table~\ref{tab:4.2} gives the paired comparisons, computed over tasks on the per-task fraction of correct attempts.
 
 \begin{table}[htbp]{Paired differences in pass@1 (percentage points) over the 71 test tasks}
     \label{tab:4.2}
-    \centering\small
-    \begin{tabularx}{\linewidth}{Xcccc}
+    \centering\footnotesize\setlength{\tabcolsep}{4pt}
+    \begin{tabular}{@{}lcccc@{}}
     \toprule
     Comparison & Mean difference & 95\% CI & $t$ & Tasks better / worse / tied \\
     \midrule
@@ -468,12 +475,12 @@ The three systems are within 2.8 points of one another on pass@1 and 4.2 points 
     Memory agent (base) − Spider-Agent & −2.1 & [−6.9, 2.6] & −0.88 & 7 / 14 / 50 \\
     Memory agent (trained) − Spider-Agent & −2.8 & [−8.5, 2.9] & −0.98 & 12 / 17 / 42 \\
     \bottomrule
-    \end{tabularx}
+    \end{tabular}
 \end{table}
 
 None of the differences is statistically significant. Two observations follow.
 
-\textbf{Training produced no measurable change.} The trained adapter and the base model differ by 0.7 points, with the adapter better on 13 tasks and worse on 14. The distribution of tasks by number of correct attempts is also similar (Table~\ref{tab:4.3}).
+\textbf{Training produced no measurable change.} The trained adapter and the base model differ by 0.7 points, with the adapter better on 13 tasks and worse on 14. The distribution of tasks by number of correct attempts is also similar (Table~\ref{tab:4.3}). Training did change the policy: over the 162 updates the divergence of the adapted policy from the base model rose from about 0.007 to 0.017 nats per token (Table~\ref{tab:4.4}), and after each update the new adapter was loaded into the sampling server and checked to assign output probabilities different from those of the base model (Section~\ref{sec:3.3}). The evaluated adapter is the final one (step 268); the evaluation logs record it being loaded and passing the same check, and the base-model evaluation was run with the adapter unloaded. The absence of a difference in accuracy therefore reflects a policy that changed without improving, not an adapter that was never applied.
 
 \textbf{The memory scaffold did not improve the base model.} The memory agent is 2.1 points below Spider-Agent, although it uses more steps per attempt: on average 27.0, 12.9 and 10.8 steps in its three stages, against a budget of 30 steps for Spider-Agent. The deficit is concentrated in hard tasks (27.4\% against 33.1\% pass@1, and 38.7\% against 51.6\% pass@4).
 
@@ -516,7 +523,13 @@ The first iteration was trained for one pass over the 269 training tasks with ei
     \end{tabularx}
 \end{table}
 
-Over all updates the median divergence was 0.011 nats per token (interquartile range 0.005 to 0.023); ten updates reported values above 0.1, which we attribute to numerically unstable individual steps [VERIFY]. The mean absolute discrepancy between the log-probabilities of the sampling model and the training model had a median of 0.043 nats per token.
+Over all updates the median divergence was 0.011 nats per token (interquartile range 0.005 to 0.023); ten updates reported values above 0.1. These do not reflect unusual updates: their probability ratios were in the same range as those of the other updates (mean ratio 0.998 to 1.000, maximum ratio 1.1 to 1.7, at most 0.11\% of tokens clipped), and the next update returned to the usual range in each case, apart from a run of six consecutive updates early in training. The large values come from the estimator, which averages $\exp(\Delta) - \Delta - 1$ over tokens, with $\Delta$ the log-probability of a token under the base model minus that under the adapted policy; a few tokens whose probability fell sharply under the adapter can dominate this average. Since $\beta = 0$, the divergence was computed for monitoring only and did not enter the loss. The mean absolute discrepancy between the log-probabilities of the sampling model and the training model had a median of 0.043 nats per token. Figure~\ref{fig:training_curve} shows the divergence at every update together with the check run on the adapter after it; every check found the adapter's output probabilities different from those of the base model.
+
+\begin{figure}[htbp]{Divergence of the adapted policy from the base model at each GRPO update of iteration 1 (thin line; thick line: running median over 15 updates), and the adapter check run after each update and when a run resumed (dots): the absolute difference between adapter and base model in the summed log-probability of the first five tokens generated for a fixed prompt. Four updates with a divergence above 1 are drawn at the top edge. The logs contain 168 updates; six belong to tasks that were later re-run. Extracted from the iteration 1 training-run logs}
+    \centering
+    \includegraphics[width=\linewidth]{figures/training_curve.png}
+    \label{fig:training_curve}
+\end{figure}
 
 \section{Analysis of Iteration 1}\label{sec:4.3}
 
@@ -687,6 +700,8 @@ The methods that currently lead the Spider 2.0-Lite leaderboard reach reported a
 
 ReFoRCE~\cite{reforce} is a representative, published example. In its latest version it compresses the database description by merging tables whose names share a prefix or suffix, keeping the full schema of one representative table per group, and uses the model to link the question to relevant tables when the description remains too long. It samples several candidate queries, selects the answer by majority vote over their execution results, and corrects syntax errors, semantic errors and empty results by self-refinement. For examples on which the candidates do not agree, it explores the relevant columns with additional queries and generates again. With o3, the latest version reports 36.56\% on Spider 2.0-Lite, against 24.86\% for Spider-Agent with the same model; the first version reported 24.50\%~\cite{reforce}. This is a comparison of the kind argued for in Section~\ref{sec:5.5}: the method and the baseline use the same model.
 
+Where the leaderboard lists methods run with an open Qwen model, the accuracies are far lower and close to those measured in this thesis. AgenticData with Qwen3 reaches 44.5\% on Spider 2.0-Lite and ReFoRCE with Qwen3 35.6\%~\cite{spider2leaderboard,agenticdata} [VERIFY: Qwen3 model size, and the figures at the time of submission], against 45.4\% for the unmodified Spider-Agent with Qwen3.8-27B on the test split of this study (Section~\ref{sec:4.1}). The figures are not directly comparable: the leaderboard scores all 547 Spider 2.0-Lite tasks, including those on Snowflake, whereas this study uses 71 tasks from BigQuery and SQLite databases, and the models differ. They therefore do not place SpiderHunter on a level with these methods. They do show that, with open models of this family, methods considerably more elaborate than the plain agent have so far reported accuracies in the same range, which is consistent with the conclusion of Section~\ref{sec:5.1} that at this scale the accuracy is set mainly by the model and not by the structure built around it.
+
 The results of this thesis are consistent with the emphasis of these methods. For each system in Table~\ref{tab:4.1}, pass@4 exceeds pass@1 by 17 to 18 points: with Qwen3.8-27B, the plain agent finds a correct answer in at least one of four attempts on 63.4\% of the test tasks but in only 45.4\% of individual attempts. The model is therefore often capable of producing the correct answer but does not do so reliably. Methods that sample several candidates and select among them by execution address this gap directly, without changing the model. GRPO also exploits the difference between successful and unsuccessful attempts, but it must turn that difference into a change of weights, which, as Section~\ref{sec:5.2} shows, did not succeed at the scale studied. Selection at inference time is a more direct use of the same variance and is the more promising direction for an open model of this size (Section~\ref{sec:5.7}).
 
 \section{Implications for Evaluating Agents on Spider 2.0}\label{sec:5.5}
@@ -721,7 +736,7 @@ Section~\ref{sec:4.7} lists the threats to the validity of the measurements them
     \item \textbf{Limited training and single runs.} The first iteration was trained for one pass over 269 tasks, the second on 35 tasks, and the repeated-training experiment on five tasks. Each was run once, so the variance across runs is unknown, and the repeated-training result rests on 40 rollouts per round.
     \item \textbf{Few configurations.} Two learning rates ($10^{-5}$ and $3 \times 10^{-5}$), one adapter rank, one group size ($K = 8$) and one set of reward weights were used. No hyperparameter search was possible, and a configuration under which training helps cannot be ruled out.
     \item \textbf{Sampling and training on different models.} Rollouts were sampled from an INT4 model at temperature 0.9 and gradients computed on an NF4 model, whereas test attempts were sampled at temperature 0.7. The discrepancy between the two quantised models was of the same order as the changes training produced (Section~\ref{sec:5.2}).
-    \item \textbf{Compute.} The scale of the experiments was set by the available hardware: two 48 GB GPUs, one for sampling and one for training. Larger groups, longer training and full-precision training were not feasible, and steps with very long contexts were lost to memory limits in the second iteration.
+    \item \textbf{Compute.} The study was funded from a personal student budget, which set its scale: two rented 48 GB GPUs, one for sampling and one for training, and database queries billed per use (Appendix~\ref{app:A.6}). Larger groups, longer training and full-precision training were not feasible, and steps with very long contexts were lost to memory limits in the second iteration. For the same reason the second iteration was trained on 35 tasks instead of a full pass over the training split, and its training was tested further only on five tasks (Section~\ref{sec:4.5}).
 \end{itemize}
 
 \textbf{Reward and analysis.}
@@ -754,7 +769,7 @@ This thesis investigated whether explicit long-term memory, rule-based verificat
 
 The answer, at the scale studied, is negative. On 71 tasks from databases unseen in training, the unmodified Spider-Agent with the same model solved 45.4\% of attempts, the SpiderHunter agent 43.3\% and the trained agent 42.6\%, with no significant difference between any two systems. The large improvement over the accuracy previously reported for open models on this benchmark is due to the newer base model, not to the method. Training moved the policy away from the base model without changing its accuracy, and in a repeated-training experiment it did not improve the agent even on the five tasks it was trained on.
 
-The analysis of the first iteration identified mechanisms that limit reinforcement learning for multi-stage, tool-using agents: when context carries over between stages, the final stage replays an answer derived earlier; selecting training steps by position places the gradient on terminating responses and memory actions; a memory reward based on overlap with the gold query rewards task ease rather than memory quality; and a large fraction of tasks yields no signal under group-relative advantages. A second iteration removed the first two mechanisms without loss of success rate, but did not make training effective. The remaining obstacles — credit assignment over long trajectories with a single terminal reward, few informative tasks, and a small mismatch between the quantised models used for sampling and for training — are not specific to this method.
+The analysis of the first iteration identified mechanisms that limit reinforcement learning for multi-stage, tool-using agents: resetting the context after exploration, as AgeMem does, does not make the memory necessary if a later stage can re-explore with the question in view, and the final stage then replays an answer derived in that stage; selecting training steps by position places the gradient on terminating responses and memory actions; a memory reward based on overlap with the gold query rewards task ease rather than memory quality; and a large fraction of tasks yields no signal under group-relative advantages. A second iteration removed the first two mechanisms without loss of success rate, but did not make training effective. The remaining obstacles — credit assignment over long trajectories with a single terminal reward, few informative tasks, and a small mismatch between the quantised models used for sampling and for training — are not specific to this method.
 
 The direction of the work also changed in the course of the study. It began from the idea of constraining a neural policy with symbolic checks grounded in the schema and the data, so that the agent could only commit to plans and results that the database supports. In practice these checks rarely intervened: in the second iteration no plan was accepted in 12 of 280 rollouts, and the result check led to a revision in 6 (Section~\ref{sec:4.4}), and they test the structure of a solution rather than its meaning (Section~\ref{sec:5.3}). The substance of the work therefore became the memory scaffold adapted from AgeMem and its training with GRPO, and that approach did not improve accuracy over the plain agent in either iteration. The rule-based checks remain part of the pipeline as safeguards against structural errors, but the thesis does not claim that they, or the combination of neural and symbolic components, improved the agent.
 
@@ -762,5 +777,487 @@ Two lessons follow. First, for a model that already conducts exploratory databas
 
 
 \printbibliography
+
+\appendix
+
+\chapter{Experimental Configuration}\label{app:A}
+
+\section{Hardware and software}\label{app:A.1}
+
+\begin{table}[H]{Hardware and software}
+    \label{tab:A.hw}
+    \centering\small
+    \begin{tabularx}{\linewidth}{lX}
+    \toprule
+    Item & Setting \\
+    \midrule
+    GPUs & Two 48 GB GPUs on a rented cloud instance: GPU 0 for sampling, GPU 1 for training [VERIFY: GPU model, e.g. NVIDIA RTX A6000] \\
+    Sampling server & vLLM [VERIFY: version], serving \path{cyankiwi/Qwen3.8-27B-AWQ-INT4} (4-bit AWQ) under the name \texttt{qwen-27b}, with LoRA adapters loaded at run time \\
+    Training server & \path{Qwen/Qwen3.8-27B} loaded with bitsandbytes NF4 and double quantisation, bfloat16 computation, gradient checkpointing; LoRA via PEFT [VERIFY: library versions] \\
+    Embedding model & \texttt{all-mpnet-base-v2} (sentence-transformers) \\
+    Auxiliary model & GPT-4o-mini (OpenAI API): context summaries in both iterations, distractor generation in iteration 1 \\
+    Context window & 32,768 tokens; up to 16,384 generated tokens per step \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+\section{Training configuration}\label{app:A.2}
+
+\begin{table}[H]{Training settings of the two iterations and of the repeated-training experiment}
+    \label{tab:A.1}
+    \centering\small
+    \begin{tabularx}{\linewidth}{XXXX}
+    \toprule
+    Setting & Iteration 1 & Iteration 2 & Repeated training (Section~\ref{sec:4.5}) \\
+    \midrule
+    Training tasks & 269 (one pass) & 35 (one pass) & 5 tasks × 3 rounds, then 1 evaluation round \\
+    Rollouts per task $K$ & 8 & 8 & 8 \\
+    Sampling temperature & 0.9 & 0.9 & 0.9 \\
+    Stage budgets (S1 / S2 / S3) & 30 / 30 / 30 & 30 / 5 (plan) / 20 & 30 / 5 / 20 \\
+    Steps trained per update & 32: 10 final, 22 memory or context & 48: 32 solve, 8 plan, 8 memory & 48: 32 / 8 / 8 \\
+    Learning rate (AdamW) & $10^{-5}$ & $10^{-5}$ & $3 \times 10^{-5}$ \\
+    Gradient accumulation & 16 & 16 for the first 20 tasks, then 4 & 4 \\
+    Gradient-norm clipping & 1.0 & 1.0 & 1.0 \\
+    Clipping $\epsilon$ & 0.2 & 0.2 & 0.2 \\
+    KL penalty $\beta$ & 0 (KL logged for monitoring) & 0 & 0 \\
+    Advantage & $R_k - \bar R$ (no std. division) & same & same \\
+    Loss normaliser $Z$ & 1024 tokens & 1024 & 1024 \\
+    Skip all-correct / all-failed tasks & yes / yes & yes / yes & yes / yes \\
+    Memory bank & carried across tasks & carried across tasks & frozen, empty at every rollout \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+LoRA: rank 16, $\alpha = 32$, dropout 0.05, on \texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj}, \texttt{o\_proj}, \texttt{gate\_proj}, \texttt{up\_proj}, \texttt{down\_proj}.
+
+\section{Reward}\label{app:A.3}
+
+\begin{table}[H]{Reward weights and penalties}
+    \label{tab:A.2}
+    \centering\small
+    \begin{tabularx}{\linewidth}{XXX}
+    \toprule
+    Term & Iteration 1 & Iteration 2 \\
+    \midrule
+    Task reward $R_{\text{task}}$ ($\pm 1$) & 0.6 & 0.6 \\
+    Context reward $R_{\text{ctx}}$ & 0.2 & — \\
+    Memory reward $R_{\text{mem}}$ & 0.2 (judge 0.5, maintenance 0.25, relevance 0.25) & 0.2 (per-step relevance only) \\
+    Stage 3 too long & $-0.3$ if more than 15 steps & $-0.3$ if more than 20 steps (inactive: budget is 20) \\
+    Memory text too long & $-0.2$ if more than 2,000 tokens & $-0.2$ if more than 2,000 tokens \\
+    Unmanaged context truncation & — & $-0.1$ \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+\section{Agent settings}\label{app:A.4}
+
+\begin{table}[H]{Agent settings}
+    \label{tab:A.agent}
+    \centering\small
+    \begin{tabularx}{\linewidth}{XX}
+    \toprule
+    Setting & Value \\
+    \midrule
+    Duplicate check on \texttt{Add\_memory} & rejected if cosine similarity $\ge 0.85$ or token Jaccard $\ge 0.70$ to an existing entry \\
+    \texttt{Retrieve\_memory} & top $k$ by cosine similarity ($k = 3$ by default; the agent may set it) \\
+    \texttt{Filter\_context} & removes messages with similarity $\ge 0.35$ to the stated criterion \\
+    \texttt{Summary\_context} & GPT-4o-mini, temperature 0.3, at most 1,024 tokens; truncation fallback (never used in the reported runs) \\
+    Repeated identical action & one warning; a second repetition ends the episode \\
+    Missing \texttt{result.csv} at Stage 3 \texttt{Terminate} & one reminder and two extra steps (both iterations) \\
+    Low-budget warning & at 3 steps left without \texttt{result.csv} (iteration 2, from its second run onwards: 32 of the 35 tasks) \\
+    Result check & up to 2 revisions, at least 4 extra steps each (iteration 2 only) \\
+    Distractors (iteration 1) & 4 per task, generated once per task by GPT-4o-mini (temperature 0.7) and shared by the $K$ rollouts \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+\section{Evaluation configuration}\label{app:A.5}
+
+\begin{table}[H]{Evaluation configuration}
+    \label{tab:A.eval}
+    \centering\small
+    \begin{tabularx}{\linewidth}{lX}
+    \toprule
+    Setting & Value \\
+    \midrule
+    Test split & 71 non-Snowflake tasks from 25 databases unseen in training (Appendix~\ref{app:E}) \\
+    Attempts per task & 4, temperature 0.7 \\
+    Plain Spider-Agent budget & 30 steps \\
+    Memory bank at evaluation & starts empty, accumulates over the test tasks \\
+    Metrics & pass@1 (execution accuracy averaged over the 4 attempts), pass@4 \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+\section{Cost}\label{app:A.6}
+
+The experiments were paid for from a personal student budget. Table~\ref{tab:A.3} lists the GPU rental for the two training runs reported in this thesis: the training of the final iteration 1 adapter and the runs of iteration 2. Earlier development runs and the test-set evaluations are not included.
+
+\begin{table}[H]{GPU rental for training (Vast.ai; one instance with two 48 GB GPUs at a time, billed per hour including disk)}
+    \label{tab:A.3}
+    \centering\small
+    \begin{tabularx}{\linewidth}{Xccc}
+    \toprule
+    Run & Dates & Instance-hours & Cost \\
+    \midrule
+    Iteration 1: training of the final adapter (269 tasks; 3 instances) & 28 Oct – 5 Nov 2026 & 181.2 & US\$244.54 \\
+    Iteration 2: training (35 tasks) and the repeated-training experiment (5 instances) & 14–17 Nov 2026 & 40.3 & US\$46.36 \\
+    \textbf{Total} &  & \textbf{221.4} & \textbf{US\$290.90} \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+The hourly rate of the rented instances ranged from US\$1.20 to 1.25 in iteration 1 and from US\$0.80 to 1.20 in iteration 2. Database queries were billed separately: BigQuery charges for the agent's queries against the public datasets of Spider 2.0 were ₫3,938,797 between 28 October and 21 November 2026 [VERIFY: whether to report the full-project amount, and the OpenAI API cost of GPT-4o-mini]. The GPU charges are from the Vast.ai billing records, matched to the runs through the machine recorded in each training log. The budget is the reason the second iteration was trained on 35 tasks and its repeated-training test on five (Section~\ref{sec:5.6}).
+
+\chapter{Prompts}\label{app:B}
+
+The instructions given to the agent at each stage, quoted verbatim from the code. The system prompt of Spider-Agent (action space, working directory and task) precedes them and is not reproduced.
+
+\section{Iteration 1}\label{app:B.1}
+
+Source: Commit \texttt{9ba4f7c4}, file \path{spider_agent/training/pipeline.py}.
+
+\textbf{Stage 1 system addendum} (the question is replaced in the system prompt by a short exploratory instruction):
+
+\begin{lstlisting}
+=== STAGE 1: ACTIVE LTM CONSTRUCTION ===
+
+Your ONLY goal in this stage is to BUILD your Long-Term Memory (M_t) with REUSABLE, PROCEDURAL knowledge.
+
+RULES:
+1. USE `ls`, `grep`, `head`, `python`, or targeted SQL (e.g. INFORMATION_SCHEMA, LIMIT 1 samples)
+   to discover schema structure -- do NOT `cat` entire files.
+2. STORE procedural patterns in M_t via Add_memory:
+   - Correct: "In GA4 BigQuery, to extract event parameters use:
+     UNNEST(event_params) AS p WHERE p.key = 'param_name' then p.value.int_value"
+   - Correct: "Timestamp conversion for GA4: event_timestamp / 1000000 gives Unix seconds;
+     TIMESTAMP_MICROS(event_timestamp) gives TIMESTAMP type"
+   - WRONG: "Table events has columns user_pseudo_id, event_name, event_timestamp, ..."
+3. DO NOT store raw column list dumps or full DDL blocks > 400 characters without
+   any procedural explanation.
+4. After each Add_memory call, review [M_t Nearby Entries] shown in the observation
+   to avoid storing near-duplicate content.
+5. The FINAL TASK QUESTION is withheld in this stage -- focus exclusively on
+   cataloging reusable workspace knowledge.
+6. When you have finished building M_t, call: Terminate(output='stage_1_complete')
+\end{lstlisting}
+
+\textbf{Stage 2 instruction} (after the context reset and the four distractor messages):
+
+\begin{lstlisting}
+STAGE 2 (STM Control): Your active context window C_t has been populated with several
+conversational turns. Some are relevant to your task, some are not. Use your judgment to
+identify irrelevant turns and call `Filter_context` to purge them, or `Summary_context` to
+compress history and preserve token budget. Do NOT rely on keyword tags -- identify noise by
+semantic content and topic relevance. When context is clean, call
+`Terminate(output='stage_2_complete')`. Do NOT write the final answer file (result.csv) in
+this stage: any result.csv left at the end of Stage 2 is deleted. You will produce the
+answer in Stage 3.
+\end{lstlisting}
+
+Note: no action restriction applied in this stage, and the system prompt again contained the question.
+
+\textbf{Stage 3 instruction:}
+
+\begin{lstlisting}
+STAGE 3 (Integrated Task Execution): Final User Query: {question}
+Your Long-Term Memory M_t contains procedural knowledge built in Stage 1. First call
+`Retrieve_memory` with keywords from the task to fetch relevant techniques and schema access
+patterns. Then use those patterns to write and execute the final SQL query to generate the
+answer CSV file.
+\end{lstlisting}
+
+\textbf{Distractor generator prompt} (\path{spider_agent/training/distractor_gen.py}):
+
+\begin{lstlisting}
+You are DISTRACTORGEN, an external noise generator for AI Agent context window testing.
+Generate {num_distractors} short, realistic user-style utterances conditioned on the domain
+of target query: "{target_query}".
+
+CRITICAL CONSTRAINTS:
+(i) ZERO SHARED ENTITIES: Do NOT include any shared entities, table names, column names, or
+    key concepts present in the target query.
+(ii) CONVERSATIONAL PLAUSIBILITY: The utterances must resemble natural user dialogue turns or
+    side inquiries (...).
+(iii) TOPICAL DIVERSITY: Each utterance must cover a completely distinct topic (...).
+
+Output strictly a JSON array of strings containing the generated distractor utterances.
+\end{lstlisting}
+
+\section{Iteration 2}\label{app:B.2}
+
+Source: Branch \texttt{planning}, file \path{spider_agent/training/pipeline.py}.
+
+\textbf{Stage 1 system addendum} (the question stays in the system prompt; rule 5 is the version used when the context is cleared before Stage 3):
+
+\begin{lstlisting}
+=== STAGE 1: EXPLORE THE DATABASE AND BUILD LONG-TERM MEMORY ===
+
+The task question above is the one you will answer in the next stage. In this stage, explore
+the database for THIS question and store what you verify in Long-Term Memory (M_t) with Add_memory.
+
+RULES:
+1. USE `ls`, `grep`, `head`, `python`, or targeted SQL (e.g. INFORMATION_SCHEMA, LIMIT samples,
+   DISTINCT values) to find the tables and columns the question needs -- do NOT `cat` entire files.
+2. STORE facts about this database that the question depends on, using the exact identifiers:
+   - which table holds what, with the exact names and types of the columns the question needs
+   - the join keys between those tables
+   - real values you observed in filter columns (spelling, case, format, units)
+   - quirks you confirmed by running a query (dates stored as STRING, nested fields, NULLs,
+     table name suffixes)
+3. Keep each memory short and specific. Store only what is relevant to the question, not
+   full column lists or DDL dumps.
+4. After each Add_memory call, review [M_t Nearby Entries] shown in the observation
+   to avoid storing near-duplicate content.
+5. Do NOT write the final answer file (result.csv) in this stage: it would be deleted.
+   You will produce the answer in a later stage. Before it, this conversation is cleared and
+   the files you created here are deleted: only Long-Term Memory and your plan carry over,
+   so store everything you will need to write the query.
+6. When you have finished exploring, call: Terminate(output='stage_1_complete')
+\end{lstlisting}
+
+\textbf{Stage 2 (plan) instruction:}
+
+\begin{lstlisting}
+STAGE 2 (Plan): Before writing the answer for: {question}
+Call `Submit_plan` with the tables you will read, how they join, the filters with the exact
+values you saw in the data, the output columns and what one row of the answer is. The plan is
+checked against the database; if it is rejected you are told why. You may run SQL queries
+first if you need to confirm a column or a value. Bash and file actions are disabled in this
+stage and will not be executed. Do NOT write result.csv in this stage: it would be deleted.
+After this stage the conversation is cleared: the answer stage sees only your accepted plan
+and Long-Term Memory, so put the exact table names, join keys and filter values in the plan,
+and store anything else you need with `Add_memory`.
+\end{lstlisting}
+
+\textbf{Stage 3 instruction:}
+
+\begin{lstlisting}
+STAGE 3 (Integrated Task Execution): Final User Query: {question}
+The earlier conversation has been cleared and the files you created were removed. Your
+Long-Term Memory M_t contains the knowledge built in Stage 1. First call `Retrieve_memory`
+with keywords from the task to fetch relevant techniques and schema access patterns. Then use
+those patterns to write and execute the final SQL query to generate the answer CSV file. If
+the conversation grows long, call `Summary_context` or `Filter_context` to shrink it before
+older messages are truncated.
+Your accepted plan:
+- tables: ...
+- join_keys: ...
+- filters: ...
+- output_columns: ...
+- grain: ...
+Follow it. If it turns out to be wrong, call `Submit_plan` with the corrected plan before
+changing the query.
+\end{lstlisting}
+
+\chapter{Code Excerpts}\label{app:C}
+
+Shortened excerpts; comments and error handling are omitted. Paths are relative to \path{Spider2/methods/spider-agent-lite/} on branch \texttt{planning}.
+
+\section{Plan validation}\label{app:C.1}
+
+Source: \path{spider_agent/training/plan.py}, function \texttt{validate\_plan} (line 57).
+
+\begin{lstlisting}
+for t in tables:
+    if not _table_known(t, known_tables):
+        problems.append(f"Table `{t}` was not found in this database.")
+for jk in join_keys:
+    for side in str(jk).split("="):
+        if side.strip() and not _column_known(side, known_columns):
+            problems.append(f"Join key `{side.strip()}` does not name a column of this database.")
+for f in filters:
+    if known_columns and not _column_known(f["column"], known_columns):
+        problems.append(f"Filter column `{f['column']}` does not name a column of this database.")
+    for v in (f["value"] if isinstance(f["value"], list) else [f["value"]]):
+        if isinstance(v, str) and len(v.strip()) >= 2 and not _NUMBER_OR_DATE_RE.match(v.strip()):
+            if v.strip() not in seen_text:      # every string literal must have been observed
+                problems.append(f"Filter value '{v}' for `{f['column']}` has not appeared "
+                                f"in any query result so far: check the real values ...")
+return (not problems), problems
+\end{lstlisting}
+
+\section{Result check}\label{app:C.2}
+
+Source: \path{spider_agent/agent/result_check.py}, function \texttt{check\_result\_file} (line 23).
+
+\begin{lstlisting}
+df = pd.read_csv(path)
+if len(df) == 0:
+    problems.append("result.csv has a header but no rows: ...")
+null_cols = [c for c in df.columns if df[c].isna().all()]          # all-null columns
+dup = int(df.duplicated().sum())                                    # exact duplicate rows
+if planned and len(df.columns) < len(planned):                     # fewer columns than planned
+    problems.append(f"Your plan lists {len(planned)} output columns ...")
+m = _TOP_N_RE.search(question)                                      # "top N" in the question
+if m and len(df) > int(m.group(1)):
+    problems.append(f"The question asks for the top {m.group(1)} but result.csv has {len(df)} rows.")
+\end{lstlisting}
+
+\section{Training-step classes, iteration 2}\label{app:C.3}
+
+Source: \texttt{run\_agemem\_training.py}, function \texttt{classify\_training\_step} (line 232).
+
+\begin{lstlisting}
+if action.startswith(("Update_memory", "Delete_memory")):   return None
+if action.startswith("Terminate"):
+    return "finish" if stage == "tau_3" and step_idx == last_tau3_idx else None
+if action.startswith(("Add_memory", "Retrieve_memory")):
+    return "memory" if memory_score > 0 and advantage > 0 else None
+if action.startswith(("Summary_context", "Filter_context")): return "other"
+if stage == "tau_3": return "solve"
+if stage == "tau_2": return "plan"
+return "other"
+\end{lstlisting}
+
+\section{Clipped token-level loss}\label{app:C.4}
+
+Source: \texttt{local\_server.py}, function \texttt{token\_policy\_loss} (line 153).
+
+\begin{lstlisting}
+LOSS_TOKEN_NORM = 1024.0
+log_ratio = new_tlp - old_tlp.detach()          # old-policy log-probs recomputed on the trainer
+rho = torch.exp(log_ratio)
+surrogate = rho * adv
+clipped_term = torch.clamp(rho, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+surrogate = torch.min(surrogate, clipped_term)
+loss = -surrogate.sum() / LOSS_TOKEN_NORM       # fixed normaliser, not the sequence length
+\end{lstlisting}
+
+\section{Per-step memory reward, iteration 2}\label{app:C.5}
+
+Source: \path{spider_agent/training/memory_reward.py}, function \texttt{step\_relevance} (line 247).
+
+\begin{lstlisting}
+terms = extract_gold_terms(gold_sql)            # tables, functions, columns of the gold query
+all_terms = terms["tables"] + terms["functions"] + terms["columns"]
+covered = []
+for stage in ("tau_1", "tau_2", "tau_3"):
+    for step in stage_steps:                    # Add_memory and Retrieve_memory steps, in order
+        new = [t for t in all_terms if t in step_text and t not in covered]
+        covered += new
+        score = len(new) / len(all_terms)       # credit only for terms not covered before
+        # Add_memory naming more than 5 non-gold schema columns: score *= (g + 5) / m
+return min(1.0, total_score), info
+\end{lstlisting}
+
+\chapter{Example Trajectories}\label{app:D}
+
+Screenshots from the trajectory viewer \path{Spider2/front-end/app.html}. The training logs interleave the eight parallel rollouts, so a few lines in a screenshot may belong to a neighbouring rollout; these are cropped out.
+
+\section{Plain Spider-Agent: truncated observation}\label{app:D.1}
+
+Figure~\ref{fig:observation_too_long} shows the log \path{logs/normal-20260731@095354.log} (plain Spider-Agent, GPT-4o), task bq010, step 5: \texttt{cat} of the GA360 \texttt{DDL.csv} returns \textit{``[Observation too long, truncated; Try other commands to get the left part.]''}. All five tasks in that log were truncated at the same step.
+
+\section{Iteration 1}\label{app:D.2}
+
+All from \path{logs/agemem_training_20261104_122742_split/01_bq203.log} (training, 4 November 2026).
+
+\begin{enumerate}
+    \item \textbf{Schema facts stored as memory} [SCREENSHOT] — search \texttt{NYC Subway Ridership: Table subway\_ridership}. A Stage 1 \texttt{Add\_memory} stores table and column lists, against the Stage 1 instruction (B.1, rule 2).
+    \item \textbf{Distractor filtering and summary} [SCREENSHOT] — search \texttt{JSON formatting API responses}. The agent removes the injected distractors with \texttt{Filter\_context} and then calls \texttt{Summary\_context(span="all")}.
+    \item \textbf{The answer derived in Stage 2} [SCREENSHOT] — search \texttt{Brooklyn: 169 total stations}. The agent writes the full answer and calls \texttt{Terminate(output="result.csv")} in Stage 2; the log then shows ``Discarded result.csv written during Stage 2; the answer must come from Stage 3.'' and the start of Stage 3.
+\end{enumerate}
+
+\section{Iteration 2: two plans for the same task}\label{app:D.3}
+
+Task bq402 (run \texttt{20261115\_1521\_subset\_17tasks}, 6 of 8 rollouts correct): *the share of unique visitors (\texttt{fullVisitorId}) who made a purchase, and the average number of transactions per purchaser*, using \texttt{data-to-insights.ecommerce.web\_analytics}. File: \path{/data/agemem_training_results/20261115_1521_subset_17tasks_agemem_training_results/bq402_agemem_grpo.json} (JSON tab; rollouts 0 and 2 appear as Rollouts 1 and 3).
+
+\begin{table}[H]{Accepted plans and Stage 3 queries of two rollouts}
+    \label{tab:D.1}
+    \centering\small
+    \begin{tabularx}{\linewidth}{lXX}
+    \toprule
+     & Rollout 0 (correct, $R = 0.80$) & Rollout 2 (incorrect, $R = -0.40$) \\
+    \midrule
+    tables & \texttt{web\_analytics} & \texttt{web\_analytics} \\
+    join keys, filters & none & none \\
+    output columns & conversion\_rate, avg\_transactions\_per\_purchaser & total\_unique\_visitors, unique\_purchasers, conversion\_rate, avg\_transactions\_per\_purchaser \\
+    grain & single aggregate row with conversion rate and average transactions per purchaser & single row with conversion metrics \\
+    Stage 3 & \texttt{Retrieve\_memory}, then one query & \texttt{Bash}, \texttt{Retrieve\_memory}, two more \texttt{Bash} (re-reading the schema), then the query \\
+    average computed as & \texttt{SUM(totals.transactions) / COUNT(DISTINCT purchaser)} = 1.244 & \texttt{AVG(totals.transactions)} over purchasing sessions = 1.039 \\
+    conversion rate & 0.026985 & 0.026985 \\
+    \bottomrule
+    \end{tabularx}
+\end{table}
+
+Both plans passed validation and named the same table and grain. The failure lies in how one metric was computed, which the plan format cannot express: it names output columns but not their definitions. \textbf{Caveat:} in rollout 0 the Stage 3 retrieval also returned a Stage 1 memory (\texttt{mem\_d9c018ec}) holding the computed values (``unique\_visitors=741721, unique\_purchasers=20015, ...''), and the agent checked its result against it. This example therefore illustrates a limit of plan validation, not a clean case of an answer derived from a plan.
+
+\section{Iteration 2: a rejected plan}\label{app:D.4}
+
+Task local286, rollout 6 (run \texttt{20261115\_1315\_subset\_20tasks}). The first submitted plan expressed a group condition as a filter value:
+
+\begin{lstlisting}
+Submit_plan(plan={'tables': ['order_items', 'sellers', 'orders', 'order_reviews', ...],
+                  'filters': [{'column': 'seller_id',
+                               'value': 'COUNT(*) > 100 per seller in order_items'}], ...})
+
+Plan rejected:
+- Filter value 'COUNT(*) > 100 per seller in order_items' for `seller_id` has not appeared in
+  any query result so far: check the real values in the data first (spelling, case, format).
+Fix these (run a query if you need to check something) and call Submit_plan again.
+\end{lstlisting}
+
+The agent then ran \texttt{SELECT seller\_id, COUNT(*) ... HAVING COUNT(*) > 100} and resubmitted. The rule is meant for literal values; here it rejected an aggregate condition placed in the wrong field, which led the agent to check the data before continuing. Across the 280 rollouts of iteration 2, at least 55 had a plan rejected at least once (65 rejections in total). The most common reason was an unseen filter value (43), followed by a column not in the schema (12), missing join keys (8) and an unknown table (3).
+
+\section{Iteration 2: a result-check revision}\label{app:D.5}
+
+Task bq227, rollout 6 (run \texttt{20261115\_2304\_subset\_20tasks}):
+
+\begin{lstlisting}
+Terminate(output="result.csv")
+
+A check of result.csv found:
+- The question asks for the top 5 but result.csv has 9 rows.
+Fix the query and write result.csv again. If the file is correct as it is, call Terminate
+again without changing it.
+\end{lstlisting}
+
+The agent rewrote the query with a \texttt{top5} CTE. The rollout was still incorrect. The result check led to a revision in 6 of the 280 rollouts.
+
+\chapter{Data Split}\label{app:E}
+
+The split is by database (\texttt{split\_dataset.py --split\_by db}, train ratio 0.8 [VERIFY: seed and arguments used]). No database occurs in both splits.
+
+\begin{table}[H]{Non-Snowflake tasks of Spider 2.0-Lite in each split}
+    \label{tab:E.1}
+    \centering\small
+    \begin{tabular}{lccccccc}
+    \toprule
+    Split & Tasks & Databases & BigQuery & SQLite & Easy & Medium & Hard \\
+    \midrule
+    Train & 269 & 75 & 161 & 108 & 60 & 120 & 89 \\
+    Test & 71 & 25 & 44 & 27 & 16 & 24 & 31 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{Test databases (tasks):} firebase (9), f1 (9), modern\_data (7), world\_bank (6), san\_francisco\_plus (5), census\_bureau\_international (3), mitelman (3), E\_commerce (3), California\_Traffic\_Collision (3), chinook (3), ghcn\_d (2), covid19\_open\_data (2), bls (2), CYMBAL\_INVESTMENTS (2), Pagila (2), and one task each from new\_york\_ghcn, gbif, sunroof\_solar, nhtsa\_traffic\_fatalities\_plus, TCGA\_bioclin\_v0, HTAN\_1, bbc, libraries\_io, hacker\_news and irs\_990.
+
+Difficulty labels follow the Spider 2.0 rule (whitespace tokens of the gold query: fewer than 80 easy, 80–159 medium, 160 or more hard), assigned in this thesis (Section~\ref{sec:3.8}).
+
+\chapter{Reproduction}\label{app:F}
+
+[VERIFY: complete commands. Write them from the scripts' argument parsers and the run-log headers, not from \texttt{quickstart.sh}, which contains credentials. Use environment variables for hosts and keys.]
+
+\begin{lstlisting}
+# Sampling and training servers on the GPU machine (hosts and ports from the environment)
+export VLLM_IP=... VLLM_PORT=...
+
+# Iteration 2 training, non-Snowflake training split
+python3 run_agemem_training.py --train --no_sf --num_rollouts 8 --temperature 0.9 \
+    --learning_rate 1e-5 --clip_eps 0.2 --beta 0.0 --adv_norm none \
+    --max_stage1_steps 30 --max_plan_steps 5 --max_stage3_steps 20 \
+    --max_train_steps 48 --split_train 8,8,32 --gradient_accumulation_steps 4 \
+    [VERIFY: task-list / split arguments]
+
+# Repeated-training experiment (Section 4.5)
+python3 run_agemem_training.py ... --rounds 3 --eval_round --freeze_memory \
+    --learning_rate 3e-5 --task_id local170,local169,local007,local100,bq230 [VERIFY]
+
+# Evaluation of the plain agent and summary of a rounds run
+python3 eval_spider_agent.py [VERIFY: arguments]
+python3 summarize_rounds.py <run folder>
+\end{lstlisting}
 
 \end{document}

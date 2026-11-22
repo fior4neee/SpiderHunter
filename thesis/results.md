@@ -29,7 +29,7 @@ The three systems are within 2.8 points of one another on pass@1 and 4.2 points 
 
 None of the differences is statistically significant. Two observations follow.
 
-**Training produced no measurable change.** The trained adapter and the base model differ by 0.7 points, with the adapter better on 13 tasks and worse on 14. The distribution of tasks by number of correct attempts is also similar (Table 4.3).
+**Training produced no measurable change.** The trained adapter and the base model differ by 0.7 points, with the adapter better on 13 tasks and worse on 14. The distribution of tasks by number of correct attempts is also similar (Table 4.3). Training did change the policy: over the 162 updates the divergence of the adapted policy from the base model rose from about 0.007 to 0.017 nats per token (Table 4.4), and after each update the new adapter was loaded into the sampling server and checked to assign output probabilities different from those of the base model (Section 3.3). The evaluated adapter is the final one (step 268); the evaluation logs record it being loaded and passing the same check, and the base-model evaluation was run with the adapter unloaded. The absence of a difference in accuracy therefore reflects a policy that changed without improving, not an adapter that was never applied.
 
 **The memory scaffold did not improve the base model.** The memory agent is 2.1 points below Spider-Agent, although it uses more steps per attempt: on average 27.0, 12.9 and 10.8 steps in its three stages, against a budget of 30 steps for Spider-Agent. The deficit is concentrated in hard tasks (27.4% against 33.1% pass@1, and 38.7% against 51.6% pass@4).
 
@@ -60,7 +60,7 @@ The first iteration was trained for one pass over the 269 training tasks with ei
 | 3 | 67 | 54.3 | 36 | 0.0136 |
 | 4 | 68 | 47.6 | 46 | 0.0167 |
 
-Over all updates the median divergence was 0.011 nats per token (interquartile range 0.005 to 0.023); ten updates reported values above 0.1, which we attribute to numerically unstable individual steps [VERIFY]. The mean absolute discrepancy between the log-probabilities of the sampling model and the training model had a median of 0.043 nats per token.
+Over all updates the median divergence was 0.011 nats per token (interquartile range 0.005 to 0.023); ten updates reported values above 0.1. These do not reflect unusual updates: their probability ratios were in the same range as those of the other updates (mean ratio 0.998 to 1.000, maximum ratio 1.1 to 1.7, at most 0.11% of tokens clipped), and the next update returned to the usual range in each case, apart from a run of six consecutive updates early in training. The large values come from the estimator, which averages $\exp(\Delta) - \Delta - 1$ over tokens, with $\Delta$ the log-probability of a token under the base model minus that under the adapted policy; a few tokens whose probability fell sharply under the adapter can dominate this average. Since $\beta = 0$, the divergence was computed for monitoring only and did not enter the loss. The mean absolute discrepancy between the log-probabilities of the sampling model and the training model had a median of 0.043 nats per token. Figure 4.x shows the divergence at every update together with the check run on the adapter after it; every check found the adapter's output probabilities different from those of the base model (`latex/figures/training_curve.png`).
 
 ## 4.3 Analysis of Iteration 1
 
