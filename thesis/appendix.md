@@ -14,9 +14,9 @@
 
 | Item | Setting |
 |---|---|
-| GPUs | Two 48 GB GPUs on a rented cloud instance: GPU 0 for sampling, GPU 1 for training [VERIFY: GPU model, e.g. NVIDIA RTX A6000] |
-| Sampling server | vLLM [VERIFY: version], serving `cyankiwi/Qwen3.8-27B-AWQ-INT4` (4-bit AWQ) under the name `qwen-27b`, with LoRA adapters loaded at run time |
-| Training server | `Qwen/Qwen3.8-27B` loaded with bitsandbytes NF4 and double quantisation, bfloat16 computation, gradient checkpointing; LoRA via PEFT [VERIFY: library versions] |
+| GPUs | Two 48 GB GPUs on a rented Vast.ai instance, a pair of NVIDIA RTX A6000, RTX 6000 Ada or RTX PRO 5000 depending on availability: GPU 0 for sampling, GPU 1 for training |
+| Sampling server | vLLM 0.31.0 (Docker image `vllm/vllm-openai:v0.31.0`), serving `cyankiwi/Qwen3.8-27B-AWQ-INT4` (4-bit AWQ) under the name `qwen-27b`, with LoRA adapters loaded at run time |
+| Training server | `Qwen/Qwen3.8-27B` loaded with bitsandbytes NF4 and double quantisation, bfloat16 computation, gradient checkpointing; LoRA via PEFT. PEFT, bitsandbytes and Accelerate were the latest releases at the time of the runs, installed on the vLLM image together with torchvision 0.28.0 |
 | Embedding model | `all-mpnet-base-v2` (sentence-transformers) |
 | Auxiliary model | GPT-4o-mini (OpenAI API): context summaries in both iterations, distractor generation in iteration 1 |
 | Context window | 32,768 tokens; up to 16,384 generated tokens per step |
@@ -403,7 +403,7 @@ The agent rewrote the query with a `top5` CTE. The rollout was still incorrect. 
 
 # Appendix E. Data Split
 
-The split is by database (`split_dataset.py --split_by db`, train ratio 0.8 [VERIFY: seed and arguments used]). No database occurs in both splits.
+The split is by database (`split_dataset.py --split_by db`, train ratio 0.8 and random seed 42, the script's defaults). No database occurs in both splits.
 
 **Table E.1.** Non-Snowflake tasks of Spider 2.0-Lite in each split.
 
@@ -420,24 +420,55 @@ Difficulty labels follow the Spider 2.0 rule (whitespace tokens of the gold quer
 
 # Appendix F. Reproduction
 
-[VERIFY: complete commands. Write them from the scripts' argument parsers and the run-log headers, not from `quickstart.sh`, which contains credentials. Use environment variables for hosts and keys.]
+The commands below are taken from the scripts' argument parsers and from the arguments recorded in the run logs. Hosts, ports and keys are read from environment variables and are not reproduced here. The training script connects to the GPU instance over SSH, starts the vLLM sampling server on GPU 0 and the training server on GPU 1 if they are not running, and loads each new adapter into vLLM after every update. Iteration 1 was run with the code at commit 9ba4f7c4, with three stages of 30 steps and at most 32 trained steps per task.
 
 ```bash
-# Sampling and training servers on the GPU machine (hosts and ports from the environment)
-export VLLM_IP=... VLLM_PORT=...
+# 1. Local machine: Spider 2.0-Lite data and the database-disjoint split
+cd Spider2/methods/spider-agent-lite
+python3.11 spider_agent_setup_lite.py
+python3.11 split_dataset.py --split_by db        # train ratio 0.8, seed 42
+export OPENAI_API_KEY=...                        # GPT-4o-mini for context summaries
+export VLLM_IP=... VLLM_PORT=...                 # SSH address of the GPU instance
 
-# Iteration 2 training, non-Snowflake training split
-python3 run_agemem_training.py --train --no_sf --num_rollouts 8 --temperature 0.9 \
-    --learning_rate 1e-5 --clip_eps 0.2 --beta 0.0 --adv_norm none \
+# 2. GPU instance (image vllm/vllm-openai:v0.31.0, two 48 GB GPUs)
+pip install --ignore-installed blinker
+pip install --no-cache-dir flask peft bitsandbytes accelerate safetensors
+pip install --no-deps torchvision==0.28.0 \
+    --index-url https://download.pytorch.org/whl/cu130
+pip install --no-deps fla-core flash-linear-attention causal-conv1d
+hf download Qwen/Qwen3.8-27B
+hf download cyankiwi/Qwen3.8-27B-AWQ-INT4
+mkdir -p /workspace          # then copy local_server.py (training server) here
+
+# 3. Local machine: iteration 2 training, in segments of 20 tasks
+#    (gradient accumulation 16 for the first segment, 4 afterwards)
+COMMON="--train --no_sf --dataset_path examples/spider2-lite-train-bydb.jsonl \
+    --ssh_host $VLLM_IP --ssh_port $VLLM_PORT \
+    --num_rollouts 8 --parallel_rollouts 8 --temperature 0.9 \
+    --clip_eps 0.2 --beta 0.0 --adv_norm none \
     --max_stage1_steps 30 --max_plan_steps 5 --max_stage3_steps 20 \
-    --max_train_steps 48 --split_train 8,8,32 --gradient_accumulation_steps 4 \
-    [VERIFY: task-list / split arguments]
+    --max_train_steps 48 --split_train 8,8,32"
+python3 run_agemem_training.py $COMMON --learning_rate 1e-5 --max_tasks 20 \
+    --gradient_accumulation_steps 16
+python3 run_agemem_training.py $COMMON --learning_rate 1e-5 --max_tasks 20 \
+    --gradient_accumulation_steps 4 --continue_from <previous run folder>
 
-# Repeated-training experiment (Section 4.5)
-python3 run_agemem_training.py ... --rounds 3 --eval_round --freeze_memory \
-    --learning_rate 3e-5 --task_id local170,local169,local007,local100,bq230 [VERIFY]
-
-# Evaluation of the plain agent and summary of a rounds run
-python3 eval_spider_agent.py [VERIFY: arguments]
+# 4. Repeated-training experiment (Section 4.5): 3 training rounds and
+#    1 evaluation round, every rollout starting from an empty memory
+python3 run_agemem_training.py $COMMON --learning_rate 3e-5 \
+    --gradient_accumulation_steps 4 \
+    --task_id local170,local169,local007,local100,bq230 \
+    --rounds 3 --eval_round --freeze_memory \
+    --resume_adapter <final adapter of iteration 2>
 python3 summarize_rounds.py <run folder>
+
+# 5. Evaluation of the plain Spider-Agent: four runs of 71 test tasks
+for r in r0 r1 r2 r3; do
+  python3 run.py --model vllm/qwen-27b --suffix $r --no_sf \
+      --dataset_path ./examples/spider2-lite-test-bydb.jsonl \
+      --max_steps 30 --max_memory_length 10 --temperature 0.7 \
+      --max_tokens 16384 --output_dir <eval folder> &
+done; wait
+python3 eval_spider_agent.py --output_dir <eval folder> \
+    --runs qwen-27b-r0,qwen-27b-r1,qwen-27b-r2,qwen-27b-r3
 ```
