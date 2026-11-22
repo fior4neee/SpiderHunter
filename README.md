@@ -9,3 +9,6 @@ On 71 Spider 2.0-Lite tasks from databases unseen in training, the unmodified Sp
 the stage before it, the gradient fell mainly on terminating and memory actions, the memory reward tracked task ease rather than memory quality, and about 40% of tasks gave no learning signal. A redesigned second iteration removes the first two problems without loss of success rate, but repeated training on five tasks did not improve accuracy even on those tasks. At this scale, added agent structure and reinforcement learning do not improve a capable base model, and gains on Spider 2.0 should be measured against the same model without the method.
 
 Keywords: LLMs, artificial intelligence, AI Agents, Reinforcement Learning, GRPO
+
+## Contact
+Email: twtvfiorainyt@gmail.com
