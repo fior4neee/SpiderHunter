@@ -93,7 +93,7 @@ The experiments were paid for from a personal student budget. Table A.3 lists th
 | Iteration 2: training (35 tasks) and the repeated-training experiment (5 instances) | 14–17 Nov 2026 | 40.3 | US\$46.36 |
 | **Total** | | **221.4** | **US\$290.90** |
 
-The hourly rate of the rented instances ranged from US\$1.20 to 1.25 in iteration 1 and from US\$0.80 to 1.20 in iteration 2. Database queries were billed separately: BigQuery charges for the agent's queries against the public datasets of Spider 2.0 were ₫3,938,797 between 28 October and 21 November 2026 [VERIFY: whether to report the full-project amount, and the OpenAI API cost of GPT-4o-mini]. The GPU charges are from the Vast.ai billing records, matched to the runs through the machine recorded in each training log. The budget is the reason the second iteration was trained on 35 tasks and its repeated-training test on five (Section 5.6).
+The hourly rate of the rented instances ranged from US\$1.20 to 1.25 in iteration 1 and from US\$0.80 to 1.20 in iteration 2. Database queries were billed separately: BigQuery charges for the agent's queries against the public datasets of Spider 2.0 were ₫3,938,797 between 28 October and 21 November 2026. Neither figure includes the OpenAI API charges for GPT-4o-mini, which produced the context summaries and, in iteration 1, the distractor tasks. These charges were small: over the whole project they remained within a prepaid credit of US\$20. The GPU charges are from the Vast.ai billing records, matched to the runs through the machine recorded in each training log. The budget is the reason the second iteration was trained on 35 tasks and its repeated-training test on five (Section 5.6).
 
 ---
 
@@ -345,9 +345,19 @@ Screenshots from the trajectory viewer `Spider2/front-end/app.html`. The trainin
 
 All from `logs/agemem_training_20261104_122742_split/01_bq203.log` (training, 4 November 2026).
 
-1. **Schema facts stored as memory** [SCREENSHOT] — search `NYC Subway Ridership: Table subway_ridership`. A Stage 1 `Add_memory` stores table and column lists, against the Stage 1 instruction (B.1, rule 2).
-2. **Distractor filtering and summary** [SCREENSHOT] — search `JSON formatting API responses`. The agent removes the injected distractors with `Filter_context` and then calls `Summary_context(span="all")`.
-3. **The answer derived in Stage 2** [SCREENSHOT] — search `Brooklyn: 169 total stations`. The agent writes the full answer and calls `Terminate(output="result.csv")` in Stage 2; the log then shows "Discarded result.csv written during Stage 2; the answer must come from Stage 3." and the start of Stage 3.
+**Schema facts stored as memory.** In Stage 1 the agent stores the columns of the subway ridership table and the tables it joins with, although the Stage 1 instruction asks for reusable patterns rather than column lists (B.1, rule 2).
+
+![Iteration 1, task bq203, Stage 1: an Add_memory call that stores table and column lists](latex/figures/traj_schema_memory.png)
+
+**Distractor filtering.** In Stage 2 the agent removes the injected distractor turns with `Filter_context`. The response to the call appears two entries later, because the log interleaves the parallel rollouts; the failed `Bash` call between them belongs to a neighbouring rollout. In another rollout of the same task the agent filters the distractors one group at a time over four steps and then condenses what remains with `Summary_context(span="all")`.
+
+![Iteration 1, task bq203, Stage 2: removing the distractors with Filter_context](latex/figures/traj_filter_context.png)
+
+![Iteration 1, task bq203, Stage 2, another rollout: the last Filter_context call (step 4) followed by Summary_context (step 5)](latex/figures/traj_summary_context.png)
+
+**The answer derived in Stage 2.** The agent writes the complete answer and calls `Terminate(output="result.csv")` while still in Stage 2. The trajectory viewer does not display the pipeline's messages, but the next lines of the run log are "Discarded result.csv written during Stage 2; the answer must come from Stage 3." and the start of Stage 3, which continues in the same context and so already contains the answer.
+
+![Iteration 1, task bq203: the complete answer written and submitted in Stage 2](latex/figures/traj_stage2_answer.png)
 
 ## D.3 Iteration 2: two plans for the same task
 
