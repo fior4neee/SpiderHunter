@@ -1,13 +1,31 @@
 % !TEX program = lualatex
 % !BIB program = biber
 \documentclass{uetgraduation}
-\usepackage[backend=biber, style=numeric, sorting=none]{biblatex} % Common styles: numeric, authoryear, apa, ieee
+\usepackage[backend=biber, style=numeric, sorting=nyt, maxbibnames=99]{biblatex}
 \usepackage{tabularx,booktabs}
 \usepackage{listings}
 \usepackage{url}
 \lstset{basicstyle=\ttfamily\footnotesize, breaklines=true, columns=fullflexible, keepspaces=true, frame=single, framerule=0.4pt, xleftmargin=2pt, xrightmargin=2pt}
 \renewcommand\tabularxcolumn[1]{>{\raggedright\arraybackslash}p{#1}} % long table cells: ragged right
 \addbibresource{references.bib} % Include the .bib extension
+% Reference list as in Phụ lục 04 of the UET rules: sorted by author surname; for each article
+% Authors, "Title", Journal (italic), Vol., No., year, pp. pages.
+\DeclareFieldFormat[article]{title}{\mkbibquote{#1}}
+\DeclareFieldFormat{journaltitle}{\mkbibemph{#1}}
+\DeclareFieldFormat[article]{volume}{Vol.~#1}
+\DeclareFieldFormat[article]{number}{No.~#1}
+\DeclareFieldFormat{pages}{\mkpageprefix[bookpagination]{#1}}
+\DeclareDelimFormat{finalnamedelim}{\addspace\bibstring{and}\space}
+\DeclareBibliographyDriver{article}{%
+  \usebibmacro{bibindex}\usebibmacro{begentry}%
+  \printnames{author}%
+  \setunit{\addcomma\space}\printfield{title}%
+  \setunit{\addcomma\space}\printfield{journaltitle}%
+  \setunit{\addcomma\space}\printfield{volume}%
+  \setunit{\addcomma\space}\printfield{number}%
+  \setunit{\addcomma\space}\printfield{year}%
+  \setunit{\addcomma\space}\printfield{pages}%
+  \usebibmacro{finentry}}
 % The class has no \chapter*, which biblatex's default heading uses: lay the heading out
 % like the class's own bibliography and add it to the table of contents.
 \defbibheading{bibliography}[\bibname]{%
@@ -27,21 +45,9 @@
 \renewcommand\appendix{\par\setcounter{chapter}{0}\setcounter{section}{0}%
   \renewcommand\@chapterprefix{Appendix}\renewcommand\thechapter{\@Alph\c@chapter}}
 
-% English cover: the same layout as the class's first (Vietnamese) cover, placed before it.
-\newcommand\englishdocumenttype[1]{\gdef\@meta@englishdocumenttype{#1}}
-\newcommand\makeenglishcover{%
-  \begin{coverpage}%
-    \centering%
-    \setfontsize{12pt}\textbf{VIETNAM NATIONAL UNIVERSITY, HANOI}\par
-    \textbf{UNIVERSITY OF ENGINEERING AND TECHNOLOGY}\par
-    \vspace{2cm}\includegraphics[scale=0.6]{UET logo.pdf}\par
-    \vspace{0.5cm}\setfontsize{14pt}\textbf{\@meta@studentname}\par
-    \vspace{1.5cm}\setfontsize{18pt}\textbf{\MakeUppercase{\@meta@title}}\par
-    \vspace{2cm}\setfontsize{14pt}\textbf{\MakeUppercase{\@meta@englishdocumenttype}}\par
-    \textbf{Major: \@meta@englishmajor}\par
-    \vfill\setfontsize{12pt}\textbf{HANOI -- \@meta@year}\par%
-  \end{coverpage}}
-% The class's \makecovers, unchanged except that the inner (second) Vietnamese cover also shows the logo.
+% Covers in the order of the UET rules for CLC students: cover (Phụ lục 01), Vietnamese inner
+% cover (Phụ lục 02), English inner cover (Phụ lục 05). This is the class's own \makecovers, except
+% that the English inner cover reads "HA NOI" as in Phụ lục 05.
 \renewcommand\makecovers{%
   \begin{coverpage}%
     \centering%
@@ -59,15 +65,28 @@
       \centering%
       \setfontsize{12pt}\textbf{ĐẠI HỌC QUỐC GIA HÀ NỘI}\par
       \textbf{TRƯỜNG ĐẠI HỌC CÔNG NGHỆ}\par
-      \vspace{2cm}\includegraphics[scale=0.6]{UET logo.pdf}\par
-      \vspace{0.5cm}\setfontsize{14pt}\textbf{\@meta@studentname}\par
+      \vspace{1.5cm}\setfontsize{14pt}\textbf{\@meta@studentname}\par
       \vspace{1.5cm}\setfontsize{18pt}\textbf{\MakeUppercase{\@meta@title}}\par
-      \vspace{2cm}\setfontsize{14pt}\textbf{\MakeUppercase{\@meta@documenttype}}\par
+      \vspace{3cm}\setfontsize{14pt}\textbf{\MakeUppercase{\@meta@documenttype}}\par
       \textbf{Ngành: \@meta@major}\par%
     }
-    \vspace{1.5cm}\setfontsize{14pt}\textbf{Cán bộ hướng dẫn: \@meta@supervisor}\par%
+    \vspace{2.5cm}\setfontsize{14pt}\textbf{Cán bộ hướng dẫn: \@meta@supervisor}\par%
     {%
       \centering\vfill\setfontsize{12pt}\textbf{HÀ NỘI -- \@meta@year}\par%
+    }
+  \end{coverpage}
+  \begin{coverpage}%
+    {%
+      \centering%
+      \setfontsize{12pt}\textbf{VIETNAM NATIONAL UNIVERSITY, HANOI}\par
+      \textbf{UNIVERSITY OF ENGINEERING AND TECHNOLOGY}\par
+      \vspace{1.5cm}\setfontsize{14pt}\textbf{\@meta@studentname}\par
+      \vspace{1.5cm}\setfontsize{18pt}\textbf{\MakeUppercase{\@meta@title}}\par
+      \vspace{3cm}\setfontsize{14pt}\textbf{Major: \@meta@englishmajor}\par
+    }
+    \vspace{3cm}\setfontsize{14pt}\textbf{Supervisor: \@meta@englishsupervisor}\par%
+    {%
+      \centering\vfill\setfontsize{12pt}\textbf{HA NOI -- \@meta@year}\par%
     }
   \end{coverpage}}
 \makeatother
@@ -79,20 +98,47 @@
 \major{Công nghệ thông tin}
 \year{2026}
 \supervisor{PGS. TS. Nguyễn Phương Thái}
-\englishdocumenttype{Undergraduate Thesis}
 \englishmajor{Information Technology}
-\makeenglishcover
+\englishsupervisor{Assoc. Prof. Dr. Nguyễn Phương Thái}
 \makecovers
 
+\begin{preamble}{Tóm tắt}
+\textbf{Tóm tắt:} Các mô hình ngôn ngữ đạt kết quả tốt trên các bộ dữ liệu chuẩn text-to-SQL quen thuộc, nhưng trên Spider 2.0, với các bài toán lấy từ quy trình xử lý dữ liệu của doanh nghiệp trên những cơ sở dữ liệu lớn và xa lạ, các phương pháp hiện có chỉ giải được một phần nhỏ. Khóa luận này nghiên cứu liệu bộ nhớ dài hạn tường minh, kiểm tra dựa trên luật và học tăng cường có cải thiện được một mô hình trọng số mở trên bộ dữ liệu này hay không. Khóa luận trình bày SpiderHunter, một tác tử và quy trình huấn luyện mở rộng Spider-Agent với các công cụ quản lý bộ nhớ và ngữ cảnh do chính tác tử điều khiển; một quá trình thực thi theo giai đoạn, trong đó tác tử khám phá cơ sở dữ liệu, lập kế hoạch rồi mới trả lời; các bước kiểm tra dựa trên luật nhằm xác thực kế hoạch với lược đồ và dữ liệu đã quan sát, đồng thời kiểm tra kết quả; và phương pháp tối ưu chính sách tương đối theo nhóm (GRPO) cho một bộ điều hợp hạng thấp trên Qwen3.8-27B.
+
+SpiderHunter được phát triển qua hai phiên bản. Phiên bản thứ nhất theo chương trình huấn luyện bộ nhớ theo giai đoạn của AgeMem: tác tử khám phá cơ sở dữ liệu và lưu lại những gì học được trước khi được yêu cầu giải bài toán. Phiên bản thứ hai thay giai đoạn trung gian bằng một giai đoạn lập kế hoạch, trong đó tác tử nộp một kế hoạch và kế hoạch được xác thực trước khi tác tử viết truy vấn cuối cùng chỉ dựa trên bộ nhớ và kế hoạch đó. Mã nguồn có tại \url{https://github.com/fior4neee/SpiderHunter/tree/main}.
+
+Trên 71 bài toán của Spider 2.0-Lite thuộc các cơ sở dữ liệu không xuất hiện khi huấn luyện, Spider-Agent nguyên bản với cùng mô hình giải đúng 45,4\% số lần thử, tác tử SpiderHunter 43,3\% và tác tử sau huấn luyện 42,6\%; không có khác biệt nào có ý nghĩa thống kê. Do đó, mức tăng so với độ chính xác từng được công bố cho các mô hình mở là nhờ mô hình nền mới hơn, không phải nhờ phương pháp. Phân tích quỹ đạo của các tác tử cho thấy khung bộ nhớ làm số bước mỗi lần thử tăng gấp ba mà không làm giảm khối lượng công việc cần thực hiện khi câu hỏi đã được biết. Phân tích quá trình huấn luyện chỉ ra vì sao học tăng cường không mang lại cải thiện: giai đoạn cuối lặp lại câu trả lời đã được suy ra ở giai đoạn trước, gradient chủ yếu rơi vào các hành động kết thúc và hành động bộ nhớ, phần thưởng bộ nhớ phản ánh độ dễ của bài toán thay vì chất lượng bộ nhớ, và khoảng 40\% số bài toán không cung cấp tín hiệu học. Phiên bản thứ hai được thiết kế lại đã loại bỏ hai vấn đề đầu mà không làm giảm tỉ lệ thành công, nhưng việc huấn luyện lặp lại trên năm bài toán không cải thiện độ chính xác, kể cả trên chính các bài toán đó. Ở quy mô này, việc bổ sung cấu trúc cho tác tử và học tăng cường không cải thiện một mô hình nền vốn đã có năng lực tốt, và các cải tiến trên Spider 2.0 cần được đo so với cùng mô hình khi không dùng phương pháp.
+
+\textit{\textbf{Từ khóa:} Spider2.0, Tác tử AI, Học tăng cường, Text-to-SQL}
+
+\end{preamble}
+
 \begin{preamble}{Abstract}
-Language models perform well on established text-to-SQL benchmarks, but on Spider 2.0, whose tasks come from enterprise data workflows over large and unfamiliar databases, existing methods solve only a small fraction of tasks. This thesis investigates whether explicit long-term memory, rule-based verification and reinforcement learning improve an open-weight model on this benchmark. It presents SpiderHunter, an agent and training pipeline that extends Spider-Agent with agent-managed memory and context tools, a staged rollout in which the agent explores the database, plans and then answers, rule-based checks that validate the plan against the schema and the observed data and inspect the result, and Group Relative Policy Optimisation (GRPO) of a low-rank adapter on Qwen3.8-27B.
+\textbf{Abstract:} Language models perform well on established text-to-SQL benchmarks, but on Spider 2.0, whose tasks come from enterprise data workflows over large and unfamiliar databases, existing methods solve only a small fraction of tasks. This thesis investigates whether explicit long-term memory, rule-based verification and reinforcement learning improve an open-weight model on this benchmark. It presents SpiderHunter, an agent and training pipeline that extends Spider-Agent with agent-managed memory and context tools, a staged rollout in which the agent explores the database, plans and then answers, rule-based checks that validate the plan against the schema and the observed data and inspect the result, and Group Relative Policy Optimisation (GRPO) of a low-rank adapter on Qwen3.8-27B.
 
 SpiderHunter was developed in two iterations. The first follows the staged memory curriculum of AgeMem: the agent explores the database and stores what it learns before it is asked to solve the task. The second replaces the intermediate stage with a planning stage, in which the agent submits a plan that is validated before it writes the final query from its memory and the plan alone. The code is available at \url{https://github.com/fior4neee/SpiderHunter/tree/main}.
 
 On 71 Spider 2.0-Lite tasks from databases unseen in training, the unmodified Spider-Agent with the same model solves 45.4\% of attempts, the SpiderHunter agent 43.3\% and the trained agent 42.6\%; none of the differences is significant. The rise over the accuracy previously reported for open models is therefore due to the newer base model, not to the method. An analysis of the agents' trajectories shows that the memory scaffold tripled the number of steps per attempt without reducing the work needed once the question was known, and an analysis of training identifies why reinforcement learning did not help: the final stage replayed answers derived in the stage before it, the gradient fell mainly on terminating and memory actions, the memory reward tracked task ease rather than memory quality, and about 40\% of tasks gave no learning signal. A redesigned second iteration removes the first two problems without loss of success rate, but repeated training on five tasks did not improve accuracy even on those tasks. At this scale, added agent structure and reinforcement learning do not improve a capable base model, and gains on Spider 2.0 should be measured against the same model without the method. 
 
-\textit{\textbf{Keywords:} LLMs, artificial intelligence, AI Agents, Reinforcement Learning, GRPO}
+\textit{Keywords: Spider2.0, AI Agents, Reinforcement Learning, Text-to-SQL}
 
+\end{preamble}
+
+\begin{preamble}{Acknowledgements}
+I extend a great appreciation to my supervisor, Assoc. Prof. Nguyễn Phương Thái, for taking me into the Natural Language Processing lab back in 2024 and for being my advisor throughout the making and completion of this graduation thesis. I am grateful for his guidance and passionate support in my development as a student and researcher.
+\end{preamble}
+
+\begin{preamble}{Declaration of Authenticity}
+I hereby declare that I am the sole author of this graduation thesis. Thus, to the best of my knowledge and belief, this thesis contains no material previously published or written by another person except where due reference is made by correct citation. This includes any thoughts taken over directly or indirectly from printed books and articles as well as all kinds of online material. It also includes my own translations from sources originally written in different foreign languages.
+
+The work contained in this thesis has not been previously submitted for examination. I also agree that the thesis may be tested for plagiarized content with the help of plagiarism software. I am aware that failure to comply with the rules of good scientific practice has grave consequences and may result in the rejection of the graduation thesis.
+
+\vspace{1.5cm}
+\hfill\begin{tabular}{c}
+Hanoi, 25th of November, 2026\\[0.3cm]
+\textbf{Student}\\[2.5cm]
+\textbf{Phan Vũ Liêm}
+\end{tabular}
 \end{preamble}
 
 \begin{contentlisting}
@@ -139,7 +185,7 @@ The principal empirical finding is negative: at the scale studied, neither the m
 
 \section{Structure of the Thesis}\label{sec:1.3}
 
-Chapter~\ref{chap:background} reviews text-to-SQL benchmarks and methods, the results of existing methods on Spider 2.0, work on memory for LLM agents and on reinforcement learning for LLMs, and methods that check a model's output with rules. Chapter~\ref{chap:method} describes the agent, the two iterations of the training method and the evaluation protocol. Chapter~\ref{chap:experiments} presents the results. Chapter~\ref{chap:discussion} discusses them, states the limitations of the study and outlines future work, and Chapter~\ref{chap:conclusion} concludes the thesis with a summary of the contributions, a theory on what methods could actually result in improvement on Spider2, what could have been done differently, and finally an important message of appreciation to my advisor teacher, Assoc. Prof. Nguyen Phuong Thai.
+Chapter~\ref{chap:background} reviews text-to-SQL benchmarks and methods, the results of existing methods on Spider 2.0, work on memory for LLM agents and on reinforcement learning for LLMs, and methods that check a model's output with rules. Chapter~\ref{chap:method} describes the agent, the two iterations of the training method and the evaluation protocol. Chapter~\ref{chap:experiments} presents the results. Chapter~\ref{chap:discussion} discusses them, states the limitations of the study and outlines future work, and Chapter~\ref{chap:conclusion} concludes the thesis with a summary of the contributions, a theory on what methods could actually result in improvement on Spider2, and what could have been done differently.
 
 \chapter{Background}\label{chap:background}
 The following chapter denotes the literature review and concepts which were implemented into the method of this thesis. Iteration 1 of the method was designed to follow the AgeMem curriculum, and iteration 2 was designed to address the limitations of iteration 1. The literature review is therefore organized to first present the benchmarks and methods for text-to-SQL, then the two lines of work on which the method builds, and finally work that checks a model's output with rules. \\
@@ -811,7 +857,6 @@ The direction of the work also changed in the course of the study. It began from
 Two lessons follow. First, for a model that already conducts exploratory database work competently, adding structure to the agent is not in itself beneficial, and each added component should be justified by an ablation against the plain agent. Second, claims of progress on Spider 2.0 require a baseline with the same model, since the model alone accounts for most of the gains observed since the benchmark was introduced. Whether memory, verification and reinforcement learning can improve such agents remains open; this thesis indicates that doing so will require finer credit assignment, settings in which memory can transfer between tasks, and verification that reaches beyond the structure of a query to its meaning.
 
 
-\printbibliography
 
 \appendix
 
@@ -1349,5 +1394,7 @@ done; wait
 python3 eval_spider_agent.py --output_dir <eval folder> \
     --runs qwen-27b-r0,qwen-27b-r1,qwen-27b-r2,qwen-27b-r3
 \end{lstlisting}
+
+\printbibliography
 
 \end{document}
