@@ -104,12 +104,14 @@ def task_outcomes():
 def training_curve():
     """KL from the base model per update and the adapter-verification difference, iteration 1.
 
-    Data: figures/iter1_kl_verification.json, extracted only from the 20 iteration 1
-    training-run logs (28 Oct - 5 Nov 2026; 16 contain updates; listed under "logs": each writes to
-    an iteration 1 run folder with K=8, temperature 0.9 and stage budgets 30/30/30). It holds
-    every "GRPO update: ... kl=" line (168 updates; 162 belong to the tasks whose results
-    were kept) and every "Adapter verification: ... diff=" line (182: one after each update
-    and one when each run resumed the adapter).
+    Data: figures/iter1_kl_verification.json, extracted only from the 15 logs of the
+    iteration 1 training run (29 Oct - 4 Nov 2026, listed under "logs"): the chain that starts
+    fresh in agemem_training_20261029_013608 and ends in agemem_training_20261104_122742
+    (adapter step 268), each log resuming the previous adapter. It holds every
+    "GRPO update: ... kl=" line (162 updates, in training order) and every
+    "Adapter verification: ... diff=" line (176: one after each update and one when each run
+    resumed the adapter). The five 28 October test runs (3- and 5-task runs, some with
+    beta=0.1 and std-normalised advantages) are excluded.
     """
     import json
     import statistics

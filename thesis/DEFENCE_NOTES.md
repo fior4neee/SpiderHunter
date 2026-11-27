@@ -110,3 +110,188 @@ Careful: saying this kind of mismatch is common in LLM reinforcement learning ev
    It appeared on 8 October 2026, after the experiments were completed. It is cited in Section 2.5 and discussed in Section 5.7.
 
 Note: the iteration 1 rollout files are no longer on disk (only the logs survive), so the 1,100 correct rollouts would have to be regenerated to actually run that SFT.
+
+---
+
+## 3. Which errors a newer model fixes (Spider 2.0 error categories)
+
+Analysis of 27 November 2026. It is not in the thesis.
+
+### The short version
+
+Moving from Qwen2.5-Coder (5.3% in the Spider 2.0 paper) to Qwen3.8-27B (45.4% plain-agent pass@1 on my test split) mainly removes the mechanical failures: syntax and dialect errors, broken agent loops, unusable output. It does not mainly fix erroneous data analysis. Data analysis and filter errors are what remain, and they become the largest share of the failures.
+
+Caveat: there are no Qwen2.5 trajectories on these tasks, so the "before" side comes from the Spider 2.0 paper's chart (Figure 2.2), which breaks down the failures of strong models. Only the Qwen3.8 side is measured.
+
+### How the plain agent's attempts ended
+
+Data: the four plain Spider-Agent runs with Qwen3.8-27B on the 71 test tasks (`/data/eval_results/spider_agent_bydb`, 284 attempts: 129 correct, 155 failed).
+
+| How the 155 failed attempts ended | Share |
+|---|---|
+| Terminated with a non-empty, wrong answer | 71% (110) |
+| No answer: step limit reached or stopped | 25% (38; 17 tasks; 22 of them had "observation too long" messages or timeouts) |
+| Terminated with an empty result | 4% (6) |
+| Terminated right after an SQL error | 1% (1) |
+
+- 40% of the *correct* attempts hit at least one SQL or dialect error along the way and still succeeded. Errors happen, but the model repairs them within the attempt.
+- Of the wrong answers, 54 were on hard tasks, 35 medium and 21 easy.
+- Tasks with an external document: 8.3% of attempts solved, against 53.0% on the others (Section 2.3).
+
+### Labels for the wrong answers
+
+I labelled 111 attempts with a non-empty wrong answer: the 110 above plus the one that ended after an SQL error. For each, I read the question, the gold result, the agent's final query and result, and the gold SQL where it exists. Each attempt has one label, its main cause.
+
+| Spider 2.0 category | Qwen3.8-27B wrong answers | Spider 2.0 chart (strong model, all failures) |
+|---|---|---|
+| Erroneous data analysis | 41.4% (46 attempts, 19 tasks) | 35.5% |
+| — Incorrect planning | 27.0% | 17.7% |
+| — Incorrect data calculation | 10.8% | 7.5% |
+| — Incorrect dialect function usage | 3.6% (all bq403: `APPROX_QUANTILES` for an exact median) | 10.3% |
+| Condition filter error | 18.9% (21, 9 tasks) | 11.5% |
+| Wrong schema linking | 18.0% (20, 8 tasks) | 27.6% |
+| — Wrong table / wrong column | 9.0% / 9.0% | 10.1% / 16.6% |
+| Misunderstanding external knowledge | 8.1% (9, 3 tasks) | 4.7% |
+| Answer format (no chart category) | 9.9% (11, 6 tasks) | — |
+| Unclear, likely data drift | 3.6% (4, 1 task) | — |
+| Syntax error | about 0% (1 of 155 failures) | 7.4% |
+| Join error | none labelled | 8.3% |
+| Excessive prompt length | the no-answer failures above | 5.1% |
+
+### What changes with the newer model
+
+- **Mostly fixed:**
+  - Syntax errors (7.4% → about 0%).
+  - Dialect-function errors (10.3% → 3.6%).
+  - Agent-protocol failures: only 1% of failures end without a usable result.
+- **Reduced:** schema linking (27.6% → 18%), especially wrong columns.
+- **Not fixed, and now the largest share:**
+  - Incorrect planning (17.7% → 27%): retention cohorts in the GA/Firebase tasks (ga005, ga020, ga021, ga028), F1 overtake logic (local355, local356), and competing readings of a definition.
+  - Condition filter errors (11.5% → 19%): a wrong ID prefix (bq090: 'LUCKY' instead of 'LUCK'), aggregates left in (bq326), periods not restricted (ga019).
+- **Consistent with Section 5.4:** pass@4 exceeds pass@1 by 17–18 points, so the model can often find the answer but not reliably. That is a planning and analysis problem, not a syntax one.
+
+### Answer-format failures
+
+About 10% of the wrong answers are right in substance and lose on output form:
+- bq328 and bq339 list every region or month, with the correct one first.
+- bq115 returns the top 10 rows, with the correct country first.
+- bq326/r2 lists the 64 countries instead of giving the count.
+- bq162 and bq278 leave out a required column.
+
+Spider 2.0's chart has no category for this.
+
+### Possible gold-answer problems (not verified)
+
+- **bq034:** the agent finds 462 stations within 50 km, against 445 in the gold. Every gold row is in the agent's answer and there are no duplicates, so the station table was probably updated after the gold was made.
+- **bq376:** the gold lists neighbourhoods with zero stations, although the question asks only for neighbourhoods with at least one.
+
+### Limits
+
+- **One annotator (me), one label per attempt.** Many attempts mix errors.
+- **No gold SQL for 45 of the 111 attempts.** Those labels rest on comparing results only.
+- **"Join error" got no labels.** Some filter or calculation errors may really be join problems that the final query alone did not show.
+- **Not like for like.** The chart covers all failures of a strong model on the full benchmark. My table covers the wrong answers of one model on 71 tasks, with repeat attempts of the same task (4 × 41 tasks).
+
+### Prepared answers
+
+1. **"Does a newer model just solve Spider 2.0?"**
+   It removes the mechanical failures: syntax, dialect and agent-loop errors. What remains is mostly erroneous data analysis and filter errors. 71% of Qwen3.8's failures are confident wrong answers, which is why accuracy is still under half.
+
+2. **"So what kind of method would help next?"**
+   Something aimed at analysis and interpretation, not at SQL correctness, for example:
+   - selecting among several candidates by execution (the pass@1–pass@4 gap);
+   - clarifying ambiguous definitions;
+   - checking that the output has the form the question asks for (about 10% of the wrong answers).
+
+3. **"How reliable are these labels?"**
+   Single annotator, one label per attempt; 45 attempts have only a gold result. Read the percentages as rough proportions, not exact figures. Some, like the near-disappearance of syntax errors, are clear regardless.
+
+### Per-task labels
+
+Runs r0–r3 are the four evaluation runs.
+
+| Task | Difficulty | Ext. doc | Attempts and labels |
+|---|---|---|---|
+| bq034 | easy | no | Unclear (likely data drift) (r0, r1, r2, r3) |
+| bq051 | hard | no | Condition filter error (r2, r3) |
+| bq059 | medium | no | Wrong table (r3) |
+| bq090 | easy | no | Condition filter error (r0, r1, r2, r3) |
+| bq112 | hard | no | Condition filter error (r0, r1, r2, r3) |
+| bq115 | easy | no | Answer format (r3) |
+| bq162 | medium | no | Answer format (r0, r1) |
+| bq169 | medium | no | Condition filter error (r0) |
+| bq278 | medium | no | Answer format (r0, r2, r3) |
+| bq326 | hard | no | Condition filter error (r0, r3); Answer format (r2) |
+| bq327 | medium | no | Incorrect data calculation (r0, r2, r3) |
+| bq328 | medium | no | Answer format (r0, r2, r3) |
+| bq339 | medium | no | Answer format (r0) |
+| bq376 | easy | no | Wrong table (r0, r1, r2, r3) |
+| bq393 | hard | no | Incorrect data calculation (r0, r1, r2, r3) |
+| bq399 | medium | no | Wrong table (r0) |
+| bq403 | medium | no | Incorrect dialect function usage (r0, r1, r2, r3) |
+| bq442 | easy | yes | Wrong column (r0, r1, r2, r3) |
+| bq457 | hard | yes | Misunderstanding external knowledge (r0, r1, r2, r3) |
+| ga005 | hard | yes | Incorrect planning (r0, r1, r2, r3) |
+| ga019 | medium | no | Condition filter error (r0, r1, r2, r3) |
+| ga020 | hard | yes | Incorrect planning (r0, r1, r2, r3) |
+| ga021 | hard | yes | Incorrect planning (r0, r1, r2, r3) |
+| ga022 | medium | yes | Incorrect planning (r0, r1) |
+| ga028 | hard | yes | Incorrect planning (r0, r1, r3) |
+| local002 | hard | no | Incorrect planning (r0) |
+| local003 | hard | yes | Misunderstanding external knowledge (r0, r2, r3) |
+| local004 | easy | no | Wrong column (r0, r1, r2, r3) |
+| local015 | hard | no | Incorrect data calculation (r2) |
+| local017 | medium | no | Incorrect planning (r3) |
+| local040 | hard | no | Incorrect planning (r2) |
+| local049 | medium | no | Wrong column (r2, r3) |
+| local066 | hard | no | Incorrect data calculation (r0); Wrong table (r2); Condition filter error (r3) |
+| local073 | hard | no | Condition filter error (r2) |
+| local309 | hard | no | Incorrect data calculation (r0); Wrong table (r1, r2, r3) |
+| local311 | hard | no | Incorrect planning (r1) |
+| local335 | medium | no | Incorrect planning (r0, r3); Incorrect data calculation (r1, r2) |
+| local336 | hard | yes | Misunderstanding external knowledge (r1, r3) |
+| local354 | medium | no | Condition filter error (r0, r1); Incorrect planning (r2) |
+| local355 | hard | no | Incorrect planning (r1, r2, r3) |
+| local356 | hard | no | Incorrect planning (r0, r1, r3) |
+
+---
+
+## 4. Hypothesis: fine-tune first, then RL, then evaluate on the test set
+
+This is a hypothesis, not a result. It was not run, because of the budget (Appendix A.6).
+
+### The claim
+
+Supervised fine-tuning on the agent's own correct rollouts (rejection-sampling fine-tuning), followed by GRPO, would probably have done better on the test split than GRPO alone did in either iteration.
+
+### Why I think so
+
+- **It is the recipe that works in related work.** SQL-Trail, TRUST-SQL and HarnessSQL all fine-tune on correct multi-turn trajectories before RL. TRUST-SQL's ablation on BIRD-dev with a 4B model: SFT only 46.2, RL only 59.9, SFT then RL 64.9. Without SFT, its RL learned to exploit the reward by retrieving every table at once.
+- **My own data points the same way.**
+  - pass@4 (63.4%) exceeds pass@1 (45.4%) by 18 points, so the model can often solve a task but does not do so reliably. Fine-tuning on its own successes targets exactly that gap.
+  - About 40% of the iteration 1 training tasks gave GRPO no signal because all rollouts agreed. SFT also learns from the all-correct tasks.
+- **GRPO alone did not move accuracy.** In the repeated-training experiment (Section 4.5), the adapter moved as far as in iteration 1, yet accuracy did not improve even on the tasks it was trained on.
+
+### How I would run it
+
+1. Collect rollouts on the training split with the iteration 2 design (planning stage, validated plan, context reset) from the base model, K = 8. This is inference only.
+2. Keep only correct and distinct trajectories, and fine-tune on them (RFT, Yuan et al.).
+3. Then run GRPO:
+   - with the execution reward only, without the memory reward, which tracked task ease;
+   - only on tasks the fine-tuned model solves sometimes but not always;
+   - with iteration 2's role-based step selection.
+4. Evaluate on the same 71 test tasks: plain agent, base SpiderHunter, SFT only, and SFT then RL.
+
+The design is informative either way. If SFT helps, the result comes with a clean ablation. If it does not, the negative finding also covers the standard recipe.
+
+### Caveats
+
+- **Scale.** The RFT paper found no gain from rejection sampling for 33B and 65B models. Qwen3.8-27B is close to that range, so a large gain is not guaranteed.
+- **Data no longer on disk.** The iteration 1 rollout files are gone (Section 2), so the correct trajectories would have to be regenerated.
+- **A cheaper alternative needs no training at all.** Sampling several attempts and selecting by execution agreement (MBR-exec) or a learned verifier targets the same pass@1–pass@4 gap. That is where MARS-SQL got its largest single gain.
+
+### Prepared answer
+
+**"What would you do with more budget?"**
+Fine-tune on the agent's own correct planning-stage trajectories, then apply GRPO with only the execution reward, on tasks with mixed outcomes. Then evaluate it against the three existing systems on the same test split.
+The reasons are that the related systems that succeed all use SFT before RL, and that my pass@1–pass@4 gap shows the model already finds correct answers but inconsistently.
