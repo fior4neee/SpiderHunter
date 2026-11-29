@@ -1,0 +1,7 @@
+
+# Local scripts with private keys and notes: keep them on this computer only
+/Spider2/methods/spider-agent-dbt/quickstart.sh
+/Spider2/methods/spider-agent-lite/quickstart.sh
+/Spider2/methods/spider-agent-snow/quickstart.sh
+/Spider2/methods/spider-agent-tc/run.sh
+/Spider2/methods/spider-agent-tc/run_test.sh
