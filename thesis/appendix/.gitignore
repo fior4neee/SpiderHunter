@@ -1,0 +1,6 @@
+# Research evidence: kept locally, not committed. It is about 3 GB, GitHub rejects files over
+# 100 MB, and the repository is public. Only this file, README.md and the checksums are tracked.
+*
+!.gitignore
+!README.md
+!SHA256SUMS.txt
