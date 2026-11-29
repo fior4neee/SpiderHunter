@@ -31,7 +31,8 @@ Copies of the 1,537 files that the thesis cites or takes its results from, saved
 The code and the data split are not copied here. On 30 November 2026, I checked that these originals matched the copies that used to be here:
 
 - **Code (in Git):** iteration 2 is in `Spider2/methods/spider-agent-lite/`, iteration 1 is the same folder at commit `9ba4f7c4`, and the trajectory viewer is `Spider2/front-end/app.html`. The iteration 2 files were checked against `main` on that date, so later changes may differ.
-- **Data split (only on the local disk):** `spider2-lite-train-bydb.jsonl` and `spider2-lite-test-bydb.jsonl` are in `Spider2/methods/spider-agent-lite/examples/`, and the file with the difficulty token counts is `Spider2/spider2-lite/evaluation_suite/gold/spider2lite_eval.jsonl`. `Spider2/.gitignore` ignores `*.jsonl`, so **these three files are not on GitHub**. Back them up with this archive. The split was made with `split_dataset.py --split_by db` (train ratio 0.8, seed 42).
+- **Data split (in Git):** `spider2-lite-train-bydb.jsonl` and `spider2-lite-test-bydb.jsonl` are in `Spider2/methods/spider-agent-lite/examples/`. The split was made with `split_dataset.py --split_by db` (train ratio 0.8, seed 42).
+- **Difficulty token counts (only on the local disk):** `Spider2/spider2-lite/evaluation_suite/gold/spider2lite_eval.jsonl`. `Spider2/.gitignore` ignores `*.jsonl`, so **this file is not on GitHub**. Back it up with this archive.
 
 Figures and screenshots are in `thesis/latex/figures/`. This includes `iter1_kl_verification.json`, the data for Figure 4.1.
 
