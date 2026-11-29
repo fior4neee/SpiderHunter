@@ -65,6 +65,8 @@ LoRA: rank 16, $\alpha = 32$, dropout 0.05, on `q_proj`, `k_proj`, `v_proj`, `o_
 | `Retrieve_memory` | top $k$ by cosine similarity ($k = 3$ by default; the agent may set it) |
 | `Filter_context` | removes messages with similarity $\ge 0.35$ to the stated criterion |
 | `Summary_context` | GPT-4o-mini, temperature 0.3, at most 1,024 tokens; truncation fallback (never used in the reported runs) |
+| Single observation | truncated at 40,000 characters |
+| History sent to the model | system prompt, latest observation and about ten recent turns |
 | Repeated identical action | one warning; a second repetition ends the episode |
 | Missing `result.csv` at Stage 3 `Terminate` | one reminder and two extra steps (both iterations) |
 | Low-budget warning | at 3 steps left without `result.csv` (iteration 2, from its second run onwards: 32 of the 35 tasks) |

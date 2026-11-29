@@ -8,7 +8,7 @@ Plain-language explanations and prepared answers for likely examiner questions. 
 
 ### The short version
 
-Sampling and training used two differently compressed copies of Qwen3.8-27B. They behave almost, but not exactly, the same. This does **not** affect the test-set comparison, because every system was evaluated on the same copy. It probably added some noise to training.
+Sampling and training used two differently compressed copies of Qwen3.8-27B. They behave almost, but not exactly, the same. All systems were evaluated on the same copy, so this cannot explain the gap between Spider-Agent and the untrained memory agent. It could affect the trained adapter's result, and it may have added noise to training. Neither effect was measured.
 
 ### What the two representations are
 
@@ -22,7 +22,7 @@ Analogy: reducing a photo from millions of colours to 16. It looks almost the sa
 | How it chooses the 4-bit values | Runs sample text through the model, finds the weights that matter most, and protects them | Uses 16 fixed levels spread to match the usual distribution of weights; no data involved |
 | Why it was used | vLLM generates text with it very fast | It is the format QLoRA training supports |
 
-The two copies predict almost the same next word for the same text, but not exactly. On average, the probability each copy gives a token differs by about **4%**. Measured: median **0.043 nats per token** (Section 4.2; exp(0.043) ≈ 1.044).
+The two copies predict similar next words for the same text, but not identical ones. Measured: a median discrepancy of **0.043 nats per token** (Section 4.2). For each response, this is the absolute difference between the two total log-probabilities, divided by the number of tokens. Differences in opposite directions cancel out, so it does **not** mean that each token's probability differs by about 4%.
 
 ### How the training loop used them
 
@@ -30,7 +30,7 @@ The two copies predict almost the same next word for the same text, but not exac
 - The **NF4 copy** learns from those rollouts and trains the LoRA adapter (a small set of "notes" on top of the model).
 - After each update the adapter is loaded back into the AWQ copy for the next task.
 
-This gives two small mismatches:
+This gives two mismatches:
 
 1. The trainer learns from rollouts produced by a near-twin, not by itself.
 2. The adapter is trained against the NF4 weights but used on the AWQ weights.
@@ -39,9 +39,10 @@ Safeguard in place: the old-policy probabilities in the PPO/GRPO ratio are recom
 
 ### Does it matter?
 
-- **Test-set comparison: no.** Plain Spider-Agent (45.4%), SpiderHunter base (43.3%) and SpiderHunter trained (42.6%) all ran on the same AWQ server. Any accuracy lost to compression applies equally to all three.
+- **Spider-Agent (45.4%) against the untrained memory agent (43.3%): no.** Both used the same AWQ checkpoint, and neither used the adapter.
+- **Untrained (43.3%) against trained memory agent (42.6%): possibly.** The adapter was trained against the NF4 weights but tested on the AWQ weights, so some of what it learned may not have carried over. This was not measured.
 - **What you cannot claim:** what unquantised (16-bit) Qwen3.8-27B would score. Never measured; listed as a limitation (Section 5.6).
-- **Training: some noise.** Training moved the model by about 1% per token (median KL 0.011, Section 4.2), while the copies differ by about 4%. The copy-to-copy difference is as large as the change training was trying to make. This is one of the four factors in Section 5.2, not the main explanation.
+- **Training: possibly some noise.** The size of the mismatch relative to the changes from training is not known. **Do not compare 0.043 with the median KL of 0.011.** The first averages differences that can cancel out; KL is, for small differences, about half the mean squared difference. Section 5.2 lists the mismatch as a possible factor, separate from the three likely ones.
 
 ### Prepared answers
 
@@ -49,13 +50,13 @@ Safeguard in place: the old-policy probabilities in the PPO/GRPO ratio are recom
    It doesn't fit. A 27B model at 16 bits needs about 54 GB for the weights alone, more than a 48 GB GPU. vLLM cannot train, and generating with the training library is far slower. Two quantised copies on two GPUs was the only workable setup with this hardware.
 
 2. **"Does this invalidate your results?"**
-   No. All systems in the test-set comparison were evaluated on the same AWQ checkpoint, so the comparison is like for like.
+   No, but it limits how I interpret the adapter's result. All three systems were tested on the same AWQ checkpoint, so the mismatch cannot explain the gap between Spider-Agent and the untrained memory agent. It may have affected how well the adapter's training carried over from NF4 to AWQ. I did not measure that, and the thesis says so (Sections 3.3 and 5.6).
 
 3. **"Could this explain why training failed?"**
-   It may have added noise, but it is unlikely to be the main cause. In the repeated-training experiment (Section 4.5) the adapter moved the model as far as in iteration 1 (KL 0.005 to 0.026), yet accuracy did not improve even on the five tasks it was trained on. That points to the learning signal itself (credit assignment over long trajectories, few informative tasks) more than to the mismatch. The mismatch was not tested in isolation, and the thesis says so.
+   It may have contributed, but I did not test it on its own, so I cannot say how much. The repeated-training experiment does not rule it out, because it used the same two versions. The thesis lists three likely factors: credit assignment over long trajectories, too few informative tasks and updates, and where the gradient was applied. The mismatch is a possible fourth.
 
 4. **"Did you measure it?"**
-   Yes. Median 0.043 nats per token between the sampling and training models, compared with a median KL of 0.011 produced by training (Section 4.2).
+   I measured a median discrepancy of 0.043 nats per token between the two models' log-probabilities (Section 4.2). That is not the same kind of measurement as KL, so I cannot say how the mismatch compares with the changes from training. I did not measure its effect on the result.
 
 5. **"How would you fix it?"**
    Use the same quantisation for sampling and training; train at full precision on a larger GPU; or correct the importance ratios for the gap between the two models (Section 5.7).
@@ -270,7 +271,7 @@ Supervised fine-tuning on the agent's own correct rollouts (rejection-sampling f
 - **My own data points the same way.**
   - pass@4 (63.4%) exceeds pass@1 (45.4%) by 18 points, so the model can often solve a task but does not do so reliably. Fine-tuning on its own successes targets exactly that gap.
   - About 40% of the iteration 1 training tasks gave GRPO no signal because all rollouts agreed. SFT also learns from the all-correct tasks.
-- **GRPO alone did not move accuracy.** In the repeated-training experiment (Section 4.5), the adapter moved as far as in iteration 1, yet accuracy did not improve even on the tasks it was trained on.
+- **GRPO alone did not move accuracy.** In the repeated-training experiment (Section 4.5), the adapter's KL from the base model reached the same range as in iteration 1's late updates, yet accuracy did not improve even on the tasks it was trained on.
 
 ### How I would run it
 
@@ -295,3 +296,59 @@ The design is informative either way. If SFT helps, the result comes with a clea
 **"What would you do with more budget?"**
 Fine-tune on the agent's own correct planning-stage trajectories, then apply GRPO with only the execution reward, on tasks with mixed outcomes. Then evaluate it against the three existing systems on the same test split.
 The reasons are that the related systems that succeed all use SFT before RL, and that my pass@1–pass@4 gap shows the model already finds correct answers but inconsistently.
+
+---
+
+## 5. "Why do all this if the accuracy is lower?"
+
+### Prepared answer
+
+> "I wanted to know whether memory and RL improve an open model on enterprise text-to-SQL. With a fair control, I found no significant improvement. I then used the training logs to investigate why, and redesigned the pipeline around what I found. The redesign moved training onto the steps that solve the task, but that wasn't enough to improve accuracy. So my contributions are the system, the controlled evaluation, and the diagnosis."
+
+### Behind the answer
+
+Table 4.1 as correct attempts (pass@1):
+
+| System | All (284) | BigQuery (176) | SQLite (108) |
+|---|---|---|---|
+| Spider-Agent | 129 | 72 | 57 |
+| Memory agent, base model | 123 | 71 | 52 |
+| Memory agent, trained adapter | 121 | 73 | 48 |
+
+- **Effect of training:** compare the adapter with the untrained memory agent. The difference is 2 attempts out of 284, so there is no measurable effect. This does not prove that there is no effect at all.
+- **Gap to Spider-Agent:** the 8 attempts come from SQLite (9 fewer) and BigQuery (1 more). The cause is not known.
+- **Do not claim subgroup wins.** The adapter's leads on BigQuery and Hard are 1 to 2 attempts, which is noise.
+- **Why the control matters:** 42.6% against the 5.3% reported for Qwen2.5-Coder would look like an 8× improvement. The models and task sets differ, and the plain-agent control shows that the method does not explain the gain.
+
+### Limits to concede
+
+- There are no ablations, each system was trained and evaluated once, and iteration 2 was not run on the test set.
+- The four mechanisms are supported by the logs. They are not proven causes.
+
+---
+
+## 6. "How do you know the adapter changed?" (Sections 4.1 and 4.2)
+
+### Prepared answer
+
+> "I checked the saved weights. LoRA's B matrices start at zero, so a new adapter does not change the model. In the final iteration 1 adapter, every value in all 256 B matrices is non-zero. KL from the base model also rose during training. But there was no measurable improvement in test accuracy."
+
+### Evidence
+
+- **Weights (main evidence):** all 45,875,200 values in the 256 B matrices are non-zero. This proves that training changed the adapter's weights. It does not show how much the agent's behaviour changed, or that the agent improved.
+- **KL (supporting evidence):** it was about 0.00003 nats per token at the first update. The median rose from 0.007 in the first quarter of training to 0.017 in the last. LoRA dropout was on for the adapter but not for the base model, so individual values are approximate.
+- **Which model each test used:** in the evaluation logs, all 14,231 requests for the adapter name the step-268 adapter, and all 14,499 requests for the base model name the base model. This shows where the requests were sent. It does not independently prove that the server applied the adapter's weights correctly.
+
+### How to read nats per token
+
+KL is 0 when the two models give the same probabilities. For small values, √(2 × KL) gives the typical (root-mean-square) change in log-probability per token. A KL of 0.011 gives about 0.15, or a relative probability change of about 16%. That could move a 50% chance to about 58%, not 66%. A few tokens can account for most of the change, so do not say that every token changed by 16%.
+
+### Do not rely on the adapter checks
+
+- All 176 iteration 1 checks found a difference from the base model (median 0.024).
+- When the same saved step was loaded again, its score changed by up to 0.084 (14 reloads, of which one gave the same score). The cause is not known.
+- The check was never run on an untrained adapter. The size of the difference is therefore not reliable, and the checks do not prove that training changed the model.
+
+### If asked whether the server really applied the adapter
+
+> "The logs show that the adapter was loaded and that every request in its evaluation was sent to it. I did not test an untrained adapter as a control, so I cannot independently confirm how the server applied its weights. The saved weights do prove that training changed the adapter itself."
