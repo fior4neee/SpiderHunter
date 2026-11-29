@@ -79,7 +79,7 @@ No credential files, `quickstart.sh` or `log.txt` files were copied. The databas
 - **Adapter evaluation:** the result files for each attempt were not kept. Only the logs remain. local018 has three graded attempts: rollout 0 failed with a Docker error (logged on 9 November at 09:00, about 6.5 hours after the task started) and counts as incorrect.
 - **Iteration 1 training:** the result files for each rollout, including the 1,100 correct rollouts, and the saved training steps (experience buffers) were not kept. Only the logs remain.
 - **Costs (Appendix A.6):** the Vast.ai billing export was in temporary storage and has been deleted. Download it again from Vast.ai, and save the BigQuery billing report too.
-- **Error labels (DEFENCE_NOTES, section 3):** the CSV was in temporary storage and has been deleted. The labels for all 41 tasks are still in the table in that section.
+- **Error labels (section 3 of `thesis/DEFENCE_NOTES.md`, kept only on the local disk):** the CSV was in temporary storage and has been deleted. The labels for all 41 tasks are still in the table in that section.
 
 ## Adapters
 
