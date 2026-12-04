@@ -53,7 +53,7 @@ LoRA: rank 16, $\alpha = 32$, dropout 0.05, on `q_proj`, `k_proj`, `v_proj`, `o_
 | Task reward $R_{\text{task}}$ ($\pm 1$) | 0.6 | 0.6 |
 | Context reward $R_{\text{ctx}}$ | 0.2 | — |
 | Memory reward $R_{\text{mem}}$ | 0.2 (judge 0.5, maintenance 0.25, relevance 0.25) | 0.2 (per-step relevance only) |
-| Stage 3 too long | $-0.3$ if more than 15 steps | $-0.3$ if more than 20 steps (inactive: budget is 20) |
+| Stage 3 too long | $-0.3$ if more than 15 steps | $-0.3$ if more than 20 steps |
 | Memory text too long | $-0.2$ if more than 2,000 tokens | $-0.2$ if more than 2,000 tokens |
 | Unmanaged context truncation | — | $-0.1$ |
 
@@ -101,7 +101,7 @@ The hourly rate of the rented instances ranged from US\$1.20 to 1.25 in iteratio
 
 # Appendix B. Prompts
 
-The instructions given to the agent at each stage, quoted verbatim from the code. The system prompt of Spider-Agent (action space, working directory and task) precedes them and is not reproduced.
+The instructions given to the agent at each stage, quoted verbatim from the code; em dashes are shown as `--`, and omitted passages are marked (...). The system prompt of Spider-Agent (action space, working directory and task) precedes them and is not reproduced.
 
 ## B.1 Iteration 1
 
@@ -171,7 +171,7 @@ CRITICAL CONSTRAINTS:
     side inquiries (...).
 (iii) TOPICAL DIVERSITY: Each utterance must cover a completely distinct topic (...).
 
-Output strictly a JSON array of strings containing the generated distractor utterances.
+Output strictly a JSON array of strings containing the generated distractor utterances (...)
 ```
 
 ## B.2 Iteration 2
@@ -409,7 +409,7 @@ Fix the query and write result.csv again. If the file is correct as it is, call 
 again without changing it.
 ```
 
-The agent rewrote the query with a `top5` CTE. The rollout was still incorrect. The result check led to a revision in 6 of the 280 rollouts.
+The agent rewrote the query with a `top5` CTE. The rollout was still incorrect. The result check was triggered in 6 of the 280 rollouts and led to a revision in 5.
 
 ---
 
@@ -452,8 +452,8 @@ hf download Qwen/Qwen3.8-27B
 hf download cyankiwi/Qwen3.8-27B-AWQ-INT4
 mkdir -p /workspace          # then copy local_server.py (training server) here
 
-# 3. Local machine: iteration 2 training, in segments of 20 tasks
-#    (gradient accumulation 16 for the first segment, 4 afterwards)
+# 3. Local machine: iteration 2 training, in segments of up to 20 tasks
+#    (gradient accumulation 16 for the first 20 tasks, 4 afterwards)
 COMMON="--train --no_sf --dataset_path examples/spider2-lite-train-bydb.jsonl \
     --ssh_host $VLLM_IP --ssh_port $VLLM_PORT \
     --num_rollouts 8 --parallel_rollouts 8 --temperature 0.9 \
@@ -462,6 +462,8 @@ COMMON="--train --no_sf --dataset_path examples/spider2-lite-train-bydb.jsonl \
     --max_train_steps 48 --split_train 8,8,32"
 python3 run_agemem_training.py $COMMON --learning_rate 1e-5 --max_tasks 20 \
     --gradient_accumulation_steps 16
+python3 run_agemem_training.py $COMMON --learning_rate 1e-5 --max_tasks 20 \
+    --gradient_accumulation_steps 16 --continue_from <previous run folder>
 python3 run_agemem_training.py $COMMON --learning_rate 1e-5 --max_tasks 20 \
     --gradient_accumulation_steps 4 --continue_from <previous run folder>
 

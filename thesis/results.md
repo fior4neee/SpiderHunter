@@ -23,8 +23,8 @@ The three systems are within 2.8 points of one another on pass@1 and 4.2 points 
 
 | Comparison | Mean difference | 95% CI | $t$ | Tasks better / worse / tied |
 |---|---|---|---|---|
-| Trained adapter − base model | −0.7 | [−6.3, 4.8] | −0.25 | 13 / 14 / 44 |
-| Memory agent (base) − Spider-Agent | −2.1 | [−6.9, 2.6] | −0.88 | 7 / 14 / 50 |
+| Trained adapter − base model | −0.7 | [−6.3, 4.9] | −0.25 | 13 / 14 / 44 |
+| Memory agent (base) − Spider-Agent | −2.1 | [−6.9, 2.7] | −0.88 | 7 / 14 / 50 |
 | Memory agent (trained) − Spider-Agent | −2.8 | [−8.5, 2.9] | −0.98 | 12 / 17 / 42 |
 
 None of the differences is statistically significant. Two observations follow.
@@ -64,9 +64,9 @@ Over all updates the median divergence was 0.011 nats per token (interquartile r
 
 ## 4.3 Analysis of Iteration 1
 
-**Composition of the trained steps.** In 159 of the 162 updates the 32 trained steps consisted of 10 final steps and 22 memory or context actions, and no other step. In the 11 updates whose selected steps I inspected during the run, 72% of the final steps were the terminating action and about 19% were SQL queries, that is, about two query steps per task; these step buffers were not kept after the run. Applying the same selection rule to the rollouts of the base-model evaluation gives the same share of terminating actions, 72%. The policy gradient was therefore applied mainly to memory actions and to a fixed one-line response, and hardly to the steps in which the query is written.
+**Composition of the trained steps.** In 159 of the 162 updates the 32 trained steps consisted of 10 final steps and 22 memory or context actions, and no other step. In the 11 updates whose selected steps I inspected during the run, 72% of the final steps were the terminating action and about 19% were SQL queries, that is, about two query steps per task; these step buffers were not kept after the run. The policy gradient was therefore applied mainly to memory actions and to a fixed one-line response, and hardly to the steps in which the query is written.
 
-**Content of the memory.** During training the agent issued 8,288 `Add_memory` calls, of which 5,380 were stored. Although Stage 1 asked for procedural knowledge, between 54% and 70% of the stored entries were database-specific schema or data facts. The share of calls that were stored fell from 78% to 52% over the run as the persistent bank grew and the duplicate check rejected more entries. In the base-model evaluation, 74.7% of the entries returned by retrieval in Stage 3 (867 of 1,161) originated from earlier tasks in the bank and not from the rollout's own Stage 1.
+**Content of the memory.** During training the agent issued 7,868 `Add_memory` calls, of which 4,764 (61%) were stored and 2,730 (35%) were rejected as near-duplicates. Although Stage 1 asked for procedural knowledge, most of the stored entries were database-specific schema or data facts. The share of calls that were stored fell from 78% in the first quarter of the run to 48% in the last, as the persistent bank grew and the duplicate check rejected more entries. In the base-model evaluation, 74.7% of the entries returned by retrieval in Stage 3 (867 of 1,161) originated from earlier tasks in the bank and not from the rollout's own Stage 1.
 
 **Relation between memory quality and success.** The training logs do not record which of the parallel rollouts stored each memory, so this relation was measured on the base-model evaluation, where the reward breakdown of every attempt is saved. Coverage is the share of the gold query's schema elements that the memories stored by an attempt contain, as computed by the memory reward. On the 36 test tasks that have a gold query (107 attempts), correct attempts had higher coverage than incorrect ones (63% against 51%), and tasks with higher mean coverage were solved more often (correlation 0.30). Within the ten tasks with mixed outcomes, however, coverage was higher in the correct attempts in three tasks, lower in six and equal in one (mean difference −9 points; sign test p = 0.51). The association across tasks therefore reflects task difficulty and does not show that better memories cause success. Ten tasks are too few to rule out a small effect within tasks, but they give no evidence of one. A reward based on this coverage therefore rewards the ease of a task rather than the quality of its memories.
 
@@ -80,7 +80,7 @@ The second iteration was trained on 35 tasks (280 rollouts). It was not evaluate
 
 **Success rate.** 132 of 280 rollouts were correct (47.1%), and 71.4% of tasks were solved by at least one rollout. By difficulty the success rate was 82.5% (5 easy tasks), 47.5% (20 medium) and 28.8% (10 hard). These figures are in the range of the first iteration's training run (51.1%) given the small number of tasks. Clearing the context before Stage 3 therefore did not reduce the success rate, although the answer now has to be derived from the plan and the stored memories alone.
 
-**Behaviour.** A plan was accepted in 268 of 280 rollouts, with a median of one planning step. Stage 3 took 12.5 steps on average (median 12), against four or fewer in most rollouts before the context was cleared; it reached the 20-step budget in 47 rollouts. The agent still wrote an answer file during Stage 1 in 183 rollouts (65%), which was deleted. The result check led to a revision in 6 rollouts, and the reminder for a missing answer file was issued in 17.
+**Behaviour.** A plan was accepted in 268 of 280 rollouts, with a median of one planning step. Stage 3 took 12.5 steps on average (median 12), against four or fewer in most rollouts before the context was cleared; it reached the 20-step budget in 47 rollouts. The agent still wrote an answer file during Stage 1 in 183 rollouts (65%), which was deleted. The result check was triggered in 6 rollouts and led to a revision in 5, and the reminder for a missing answer file was issued in 17.
 
 **Composition of the trained steps.** Sixteen updates were applied; one further update failed because every step exceeded GPU memory. Of the 768 selected steps, 493 (64%) were Stage 3 solving steps, 133 plan steps, 78 memory steps and 64 exploration steps used to fill the budget on tasks with short Stage 3 trajectories. Of these, 35 steps were dropped for memory. Compared with the first iteration, in which query-writing steps were nearly absent from the trained set, the redesign places the gradient on the steps that derive the answer.
 
@@ -115,7 +115,7 @@ Because the second iteration's training changed the adapter only slightly (Secti
 ## 4.6 Summary of Findings
 
 1. On 71 held-out tasks, a three-stage memory agent built on the base model performs no better than the unmodified Spider-Agent (43.3% against 45.4% pass@1), while using more steps.
-2. Training the first iteration on 269 tasks moved the policy measurably away from the base model but did not change its accuracy (42.6% against 43.3% pass@1; 95% CI of the difference [−6.3, 4.8]).
+2. Training the first iteration on 269 tasks moved the policy measurably away from the base model but did not change its accuracy (42.6% against 43.3% pass@1; 95% CI of the difference [−6.3, 4.9]).
 3. The first iteration applied the policy gradient mostly to memory actions and terminating responses and rarely to query-writing steps, and its final stage could repeat an answer derived earlier.
 4. The second iteration removes these two properties without loss of success rate: the answer is derived in the final stage from stored memories and a validated plan, and 64% of trained steps are solving steps.
 5. The second iteration's training run changed the adapter only slightly (a median divergence of 0.0003 nats per token, against 0.011 in the first iteration). When repeated training on five tasks, with a higher learning rate and more optimiser steps per update, brought the divergence into the range of the first iteration's late updates, accuracy on those same tasks did not improve (67.5% to 57.5%, not significant), so further training of this design was not pursued.

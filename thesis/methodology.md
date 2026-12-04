@@ -150,7 +150,7 @@ $$
 
 Repeating known content therefore earns nothing. To discourage indiscriminate schema dumps, an `Add_memory` step whose text mentions $m$ schema columns of which only $g$ are in $G$ is discounted by $d_i = (g + 5)/m$ whenever $m - g > 5$; otherwise $d_i = 1$. Rejected duplicates and entries that are later deleted score zero. For tasks without a gold query, $G$ is extracted from the final SQL of the rollouts in the group that produced a correct result; if there is none, $R_{\text{mem}}$ is set to a constant for all rollouts so that it does not affect the advantage.
 
-**Penalties.** $-0.3$ if Stage 3 exceeds $N_{\max} = 20$ steps, $-0.2$ if the text written to memory exceeds 2,000 tokens, and $-0.1$ if the harness had to truncate the context before the agent had used a context-management action. With a Stage 3 budget equal to $N_{\max}$, the first term is inactive in the reported configuration. Correctness still dominates ($1.2$ against at most $0.8$).
+**Penalties.** $-0.3$ if Stage 3 exceeds $N_{\max} = 20$ steps, $-0.2$ if the text written to memory exceeds 2,000 tokens, and $-0.1$ if the harness had to truncate the context before the agent had used a context-management action. Correctness still dominates ($1.2$ against at most $0.8$).
 
 ### 3.7.4 Step selection and training configuration
 
